@@ -126,8 +126,11 @@ class MultiScaleSpectralBlock(nn.Module):
         self.gain1 = nn.Parameter(torch.ones(comp_dim))
         self.gain2 = nn.Parameter(torch.ones(comp_dim))
 
-        slopes = torch.linspace(0.0, 7.5, num_heads)
-        self.decay_logits = nn.Parameter(slopes.unsqueeze(1).expand(num_heads, self.head_dim).reshape(-1))
+        decay_rates = torch.linspace(0.05, 0.9, num_heads)
+        decay_logits = torch.logit(decay_rates)
+        self.decay_logits = nn.Parameter(
+            decay_logits.unsqueeze(1).expand(num_heads, self.head_dim).reshape(-1)
+        )
         self.token_scale = nn.Parameter(torch.ones(comp_dim) * 0.25)
 
         self.block_weights = nn.Parameter(torch.randn(num_blocks, num_blocks, self.block_size) * 0.05)
@@ -166,7 +169,15 @@ class MultiScaleSpectralBlock(nn.Module):
 # 5. 超軽量・高度なサンプリング対応 周波数GPTモデル
 # ==========================================
 class UltraCompactSpectralGPT(nn.Module):
-    def __init__(self, vocab_size, embed_dim, compression_ratio=0.5, rank=64, num_layers=4):
+    def __init__(
+        self,
+        vocab_size,
+        embed_dim,
+        compression_ratio=0.5,
+        rank=64,
+        num_layers=4,
+        init_embedding=None,
+    ):
         super().__init__()
         self.vocab_size = vocab_size
         self.embed_dim = embed_dim
@@ -176,7 +187,15 @@ class UltraCompactSpectralGPT(nn.Module):
         self.is_trained = 0
         self.distillation_metadata = None
         self.comp_dim = int(embed_dim * compression_ratio)
-        dct_wte = torch.randn(vocab_size, self.comp_dim) / math.sqrt(self.comp_dim)
+        if init_embedding is None:
+            dct_wte = torch.randn(vocab_size, self.comp_dim) / math.sqrt(self.comp_dim)
+        else:
+            if init_embedding.shape != (vocab_size, embed_dim):
+                raise ValueError(
+                    "Initial embedding shape does not match the model: "
+                    f"{tuple(init_embedding.shape)} != {(vocab_size, embed_dim)}"
+                )
+            dct_wte = dct_1d(init_embedding.detach().float())[:, :self.comp_dim]
 
         self.freq_embed = FrequencyAdaptiveEmbedding(dct_wte, low_freq_ratio=0.25)
         self.blocks = nn.ModuleList([
@@ -436,7 +455,7 @@ def evaluate_perplexity(model, tokenizer, eval_texts, device):
         loss = F.cross_entropy(shift_logits.view(-1, shift_logits.size(-1)), shift_labels.view(-1), reduction="sum")
         total_nll += loss.item()
         total_tokens += shift_labels.numel()
-    return math.exp(total_nll / max(1, total_tokens))
+    return _perplexity_from_mean_nll(total_nll / max(1, total_tokens))
 
 
 def train_student(
@@ -444,11 +463,13 @@ def train_student(
     student,
     tokenizer=None,
     train_texts=None,
-    epochs=3,
-    learning_rate=3e-4,
+    epochs=8,
+    learning_rate=1e-4,
     temperature=2.0,
-    kd_weight=0.7,
+    kd_weight=0.9,
     weight_decay=0.01,
+    max_grad_norm=1.0,
+    train_samples=1000,
     max_length=128,
     save_directory=None,
 ):
@@ -463,12 +484,16 @@ def train_student(
         raise ValueError("kd_weight must be between 0 and 1")
     if weight_decay < 0:
         raise ValueError("weight_decay cannot be negative")
+    if max_grad_norm <= 0:
+        raise ValueError("max_grad_norm must be greater than 0")
+    if train_samples < 1:
+        raise ValueError("train_samples must be at least 1")
     if max_length < 2:
         raise ValueError("max_length must be at least 2")
     if tokenizer is None:
         tokenizer = T5Tokenizer.from_pretrained("rinna/japanese-gpt2-small")
     if train_texts is None:
-        train_texts = load_training_texts(max_samples=120)
+        train_texts = load_training_texts(max_samples=train_samples)
     train_texts = list(train_texts)
     if not train_texts:
         raise ValueError("train_texts must contain at least one text")
@@ -486,6 +511,7 @@ def train_student(
             "vocab_size": len(tokenizer),
         },
         "student": {
+            "architecture_version": 2,
             "vocab_size": student.vocab_size,
             "embed_dim": student.embed_dim,
             "compression_ratio": student.compression_ratio,
@@ -498,11 +524,13 @@ def train_student(
             "temperature": float(temperature),
             "kd_weight": float(kd_weight),
             "weight_decay": float(weight_decay),
+            "max_grad_norm": float(max_grad_norm),
             "max_length": max_length,
             "batch_size": 1,
             "optimizer": "AdamW",
         },
         "train_text_count": len(train_texts),
+        "train_sample_limit": train_samples,
         "train_texts_sha256": hashlib.sha256(
             json.dumps(
                 train_texts,
@@ -524,7 +552,7 @@ def train_student(
             Path(__file__).resolve().parents[2]
             / "data"
             / (
-                f"spectral_gpt_v2_cr{student.compression_ratio:g}_"
+                f"spectral_gpt_v2_v2_cr{student.compression_ratio:g}_"
                 f"rank{student.rank}_layers{student.num_layers}"
             )
             / "distilled"
@@ -610,6 +638,7 @@ def train_student(
 
             optimizer.zero_grad()
             loss.backward()
+            torch.nn.utils.clip_grad_norm_(student.parameters(), max_grad_norm)
             optimizer.step()
             total_loss += loss.item()
             steps += 1
@@ -647,23 +676,25 @@ def evaluate_degradation(teacher, student, input_ids):
         teacher_eval_logits = teacher_logits[:, :-1, :]
         student_eval_logits = student_logits[:, :-1, :]
         labels = input_ids[:, 1:].to(student_device)
-        teacher_ppl = math.exp(
-            F.cross_entropy(
-                teacher_eval_logits.to(student_device).reshape(
-                    -1, teacher_eval_logits.shape[-1]
-                ),
-                labels.reshape(-1),
-            ).item()
+        teacher_mean_nll = F.cross_entropy(
+            teacher_eval_logits.to(student_device).reshape(
+                -1, teacher_eval_logits.shape[-1]
+            ),
+            labels.reshape(-1),
+        ).item()
+        student_mean_nll = F.cross_entropy(
+            student_eval_logits.reshape(-1, student_eval_logits.shape[-1]),
+            labels.reshape(-1),
+        ).item()
+        teacher_ppl = _perplexity_from_mean_nll(teacher_mean_nll)
+        student_ppl = _perplexity_from_mean_nll(student_mean_nll)
+        ppl_ratio = _perplexity_from_mean_nll(
+            student_mean_nll - teacher_mean_nll
         )
-        student_ppl = math.exp(
-            F.cross_entropy(
-                student_eval_logits.reshape(-1, student_eval_logits.shape[-1]),
-                labels.reshape(-1),
-            ).item()
-        )
-        ppl_ratio = student_ppl / teacher_ppl
         ppl_increase_pct = (ppl_ratio - 1.0) * 100
     else:
+        teacher_mean_nll = None
+        student_mean_nll = None
         teacher_ppl = None
         student_ppl = None
         ppl_ratio = None
@@ -698,6 +729,8 @@ def evaluate_degradation(teacher, student, input_ids):
     ).float().mean().item() * 100
 
     return {
+        "teacher_mean_nll": teacher_mean_nll,
+        "student_mean_nll": student_mean_nll,
         "teacher_perplexity": teacher_ppl,
         "student_perplexity": student_ppl,
         "perplexity_ratio": ppl_ratio,
@@ -713,6 +746,13 @@ def evaluate_degradation(teacher, student, input_ids):
         ),
         "next_token_count": teacher_next_logits.shape[0],
     }
+
+
+def _perplexity_from_mean_nll(mean_nll):
+    try:
+        return math.exp(mean_nll)
+    except OverflowError:
+        return math.inf
 
 
 @torch.inference_mode()
@@ -749,8 +789,8 @@ def evaluate_degradation_dataset(
 
         metrics = evaluate_degradation(teacher, student, input_ids)
         token_count = metrics["perplexity_token_count"]
-        teacher_nll += math.log(metrics["teacher_perplexity"]) * token_count
-        student_nll += math.log(metrics["student_perplexity"]) * token_count
+        teacher_nll += metrics["teacher_mean_nll"] * token_count
+        student_nll += metrics["student_mean_nll"] * token_count
         total_tokens += token_count
         input_top1_matches += metrics["top1_agreement_pct"] * token_count
         input_kl_sum += metrics["mean_kl_teacher_to_student"] * token_count
@@ -764,9 +804,13 @@ def evaluate_degradation_dataset(
         raise ValueError("No validation text produced at least two tokens")
     print()
 
-    teacher_perplexity = math.exp(teacher_nll / total_tokens)
-    student_perplexity = math.exp(student_nll / total_tokens)
-    perplexity_ratio = student_perplexity / teacher_perplexity
+    mean_teacher_nll = teacher_nll / total_tokens
+    mean_student_nll = student_nll / total_tokens
+    teacher_perplexity = _perplexity_from_mean_nll(mean_teacher_nll)
+    student_perplexity = _perplexity_from_mean_nll(mean_student_nll)
+    perplexity_ratio = _perplexity_from_mean_nll(
+        mean_student_nll - mean_teacher_nll
+    )
     return {
         "num_texts": evaluated_texts,
         "num_tokens": total_tokens,
@@ -860,7 +904,8 @@ def runit(cache_dir=None, compression_ratio=0.875, rank=256, num_layers=8):
 
     if cache_dir is None:
         cache_name = (
-            f"spectral_gpt_v2_cr{compression_ratio:g}_rank{rank}_layers{num_layers}"
+            f"spectral_gpt_v2_v2_cr{compression_ratio:g}_"
+            f"rank{rank}_layers{num_layers}"
         )
         cache_dir = Path(__file__).resolve().parents[2] / "data" / cache_name
     else:
@@ -895,6 +940,7 @@ def runit(cache_dir=None, compression_ratio=0.875, rank=256, num_layers=8):
             compression_ratio=compression_ratio,
             rank=rank,
             num_layers=num_layers,
+            init_embedding=teacher.get_input_embeddings().weight,
         ).to(device)
         student.save_pretrained(cache_dir)
         print(f"未学習Studentを初期化し、キャッシュしました: {cache_dir}")
@@ -1041,7 +1087,11 @@ def prompt_test(teacher, student, tokenizer=None, max_new_tokens=50, eval_sample
     print("\nTeacher: " + tokenizer.decode(teacher_tokens, skip_special_tokens=True))
     print("Student: " + tokenizer.decode(student_generated, skip_special_tokens=True))
 
-    validation_texts = load_validation_texts(max_samples=eval_samples)
+    training_metadata = student.distillation_metadata or {}
+    validation_texts = load_validation_texts(
+        max_samples=eval_samples,
+        skip_samples=training_metadata.get("train_text_count", 120),
+    )
     validation_metrics = evaluate_degradation_dataset(
         teacher,
         student,
