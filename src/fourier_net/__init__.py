@@ -1,4 +1,4 @@
-from . import eval1, eval2, eval3, wavlet1, wavlet2, spectral_gpt_v2, eval4
+from . import eval1, eval2, eval3, wavlet1, wavlet2, spectral_gpt_v2, eval4, eval5
 
 def main():
     # eval1.train_and_evaluate()
@@ -6,7 +6,8 @@ def main():
     # eval3.runit()
     # wavlet1.runit()
     # wavlet2.runit()
-    eval4.benchmark()
+    # eval4.benchmark()
+    eval5.benchmark()
 
     # teacher, student = spectral_gpt_v2.runit()
     # spectral_gpt_v2.train_student(
