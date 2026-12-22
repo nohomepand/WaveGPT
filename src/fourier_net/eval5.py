@@ -751,7 +751,9 @@ def benchmark():
         source_label = f"custom:{dataset_name}:{max_documents}"
 
     conversation_text = "\n".join(source_texts)
-    tokenizer = CharTokenizer(conversation_text)
+    from .tokenizers import language, japanese
+    tokenizer = japanese.JapaneseTokenizer() # language.LanguageTokenizer() # CharTokenizer(conversation_text)
+    tokenizer.fit(conversation_text)
     data = torch.tensor(tokenizer.encode(conversation_text), dtype=torch.long)
     print(f"学習データ: {len(source_texts)} 件 / {data.numel():,} 文字 / 語彙数 {tokenizer.vocab_size:,}")
     print(f"データソース: {source_label}")

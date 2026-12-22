@@ -9,6 +9,10 @@ authors = [
 requires-python = ">=3.14,<3.15"
 dependencies = [
     "datasets>=5.2.0",
+    "diskcache-rs>=0.4.13",
+    "numba>=0.68.1",
+    "numpy>=2.0",
+    "Pillow>=11",
     "protobuf>=7.37.0",
     "sentencepiece>=0.2.3",
     "tiktoken>=0.14.0",
