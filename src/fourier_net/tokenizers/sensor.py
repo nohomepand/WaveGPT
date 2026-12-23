@@ -1,10 +1,12 @@
+import io
+import pickle
 from collections.abc import Sequence
 from typing import Any
 
 import numpy as np
 from numba import njit
 
-from .base import Tokenizer
+from .base import _Tokenizer
 
 
 @njit(cache=True)
@@ -67,7 +69,7 @@ def _as_sensor_array(value: Any) -> np.ndarray:
     raise ValueError("sensor data must be 1D or 2D")
 
 
-class SensorTokenizer(Tokenizer):
+class SensorTokenizer(_Tokenizer):
     """Quantize 1D/2D sensor data, using a fixed or per-channel range."""
 
     def __init__(
@@ -139,3 +141,38 @@ class SensorTokenizer(Tokenizer):
             self.levels,
         )
         return result.reshape(-1) if len(self._shape) == 1 else result
+
+    @property
+    def vocab_size(self) -> int:
+        return self.levels
+
+    @classmethod
+    def load(cls, stm: io.IOBase) -> "SensorTokenizer":
+        payload = pickle.load(stm)
+        if payload.get("type") != "SensorTokenizer":
+            raise ValueError("invalid SensorTokenizer data")
+        tokenizer = cls(
+            levels=payload["levels"],
+            min_value=payload["min_value"],
+            max_value=payload["max_value"],
+        )
+        shape = payload["shape"]
+        tokenizer._shape = None if shape is None else tuple(shape)
+        tokenizer._minimums = None if payload["minimums"] is None else np.array(payload["minimums"], dtype=np.float64)
+        tokenizer._maximums = None if payload["maximums"] is None else np.array(payload["maximums"], dtype=np.float64)
+        return tokenizer
+
+    def dump(self, stm: io.IOBase) -> io.IOBase:
+        pickle.dump(
+            {
+                "type": "SensorTokenizer",
+                "levels": self.levels,
+                "min_value": self.min_value,
+                "max_value": self.max_value,
+                "shape": None if self._shape is None else list(self._shape),
+                "minimums": None if self._minimums is None else self._minimums.tolist(),
+                "maximums": None if self._maximums is None else self._maximums.tolist(),
+            },
+            stm,
+        )
+        return stm

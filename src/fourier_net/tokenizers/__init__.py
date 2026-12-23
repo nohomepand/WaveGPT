@@ -1,6 +1,6 @@
 """Tokenizers for text, audio, sensor, and image data."""
 
-from .base import Tokenizer
+from .base import _Tokenizer
 from .japanese import JapaneseTokenizer
 from .audio import AudioTokenizer
 from .sensor import SensorTokenizer
@@ -8,7 +8,7 @@ from .image import ImageTokenizer
 from .language import LanguageTokenizer
 
 __all__ = [
-    "Tokenizer",
+    "_Tokenizer",
     "JapaneseTokenizer",
     "AudioTokenizer",
     "SensorTokenizer",

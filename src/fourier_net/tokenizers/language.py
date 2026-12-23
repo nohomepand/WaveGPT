@@ -1,4 +1,6 @@
 import json
+import io
+import pickle
 import threading
 from collections.abc import Iterable
 from pathlib import Path
@@ -8,7 +10,7 @@ import numpy as np
 from diskcache_rs import Cache
 from numba import njit
 
-from .base import Tokenizer
+from .base import _Tokenizer
 
 
 @njit(cache=True)
@@ -119,7 +121,7 @@ def _decode_lz78_jit(
     return output[:output_size], output_size
 
 
-class LanguageTokenizer(Tokenizer):
+class LanguageTokenizer(_Tokenizer):
     """LZ78-style dictionary tokenizer for arbitrary text.
 
     The dictionary is extended sequentially for each (prefix ID, character)
@@ -135,7 +137,7 @@ class LanguageTokenizer(Tokenizer):
         self.cache_dir = Path(cache_dir)
         self.cache_dir.parent.mkdir(parents=True, exist_ok=True)
         self.cache = Cache(str(self.cache_dir))
-        self.vocab_size = vocab_size
+        self._vocab_size_limit = vocab_size
         self._lock = threading.RLock()
         self._pair_to_id: dict[tuple[int, str], int] = {(0, ""): 0}
         self._id_to_pair: dict[int, tuple[int, str]] = {0: (0, "")}
@@ -180,6 +182,10 @@ class LanguageTokenizer(Tokenizer):
 
         if "meta.next_id" not in cache_keys:
             self.cache.set("meta.next_id", self._next_id)
+
+    @property
+    def vocab_size(self) -> int:
+        return len(self._id_to_pair)
 
     @staticmethod
     def _pair_key(prefix_id: int, char: str) -> str:
@@ -251,9 +257,9 @@ class LanguageTokenizer(Tokenizer):
         return None
 
     def _assign_id(self, prefix_id: int, char: str) -> int:
-        if self.vocab_size is not None and self._next_id >= self.vocab_size:
+        if self._vocab_size_limit is not None and self._next_id >= self._vocab_size_limit:
             raise ValueError(
-                f"vocab_size={self.vocab_size} would be exceeded "
+                f"vocab_size={self._vocab_size_limit} would be exceeded "
                 f"(next token ID={self._next_id})"
             )
 
@@ -378,4 +384,50 @@ class LanguageTokenizer(Tokenizer):
 
     def encode_many(self, texts: Iterable[str]) -> list[list[int]]:
         return [self.encode(text) for text in texts]
+
+    @classmethod
+    def load(cls, stm: io.IOBase) -> "LanguageTokenizer":
+        payload = pickle.load(stm)
+        if payload.get("type") != "LanguageTokenizer":
+            raise ValueError("invalid LanguageTokenizer data")
+        tokenizer = cls(cache_dir=payload["cache_dir"], vocab_size=payload["vocab_size"])
+        tokenizer._pair_to_id = {
+            (int(prefix_id), str(char)): int(token_id)
+            for (prefix_id, char), token_id in payload["pair_to_id"].items()
+        }
+        tokenizer._id_to_pair = {
+            int(token_id): (int(prefix_id), str(char))
+            for token_id, (prefix_id, char) in payload["id_to_pair"].items()
+        }
+        tokenizer._next_id = int(payload["next_id"])
+        tokenizer.cache.set("meta.next_id", tokenizer._next_id)
+        for (prefix_id, char), token_id in tokenizer._pair_to_id.items():
+            tokenizer.cache.set(
+                tokenizer._pair_key(prefix_id, char),
+                token_id,
+            )
+        for token_id, (prefix_id, char) in tokenizer._id_to_pair.items():
+            tokenizer.cache.set(
+                tokenizer._id_key(token_id),
+                tokenizer._id_pair_value(prefix_id, char),
+            )
+            tokenizer.cache.set(
+                tokenizer._phrase_key(token_id),
+                tokenizer._id_to_phrase(token_id),
+            )
+        return tokenizer
+
+    def dump(self, stm: io.IOBase) -> io.IOBase:
+        pickle.dump(
+            {
+                "type": "LanguageTokenizer",
+                "cache_dir": str(self.cache_dir),
+                "vocab_size": self._vocab_size_limit,
+                "pair_to_id": dict(self._pair_to_id),
+                "id_to_pair": dict(self._id_to_pair),
+                "next_id": self._next_id,
+            },
+            stm,
+        )
+        return stm
 

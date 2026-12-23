@@ -1,9 +1,11 @@
+import io
+import pickle
 from typing import Any
 
 import numpy as np
 from numba import njit
 
-from .base import Tokenizer
+from .base import _Tokenizer
 
 
 @njit(cache=True)
@@ -149,7 +151,7 @@ def _normalise_data(data: np.ndarray) -> np.ndarray:
     return np.clip(result, 0.0, 1.0)
 
 
-class ImageTokenizer(Tokenizer):
+class ImageTokenizer(_Tokenizer):
     """Tokenize NumPy or Pillow images into even-sized n x n patches.
 
     The image height and width must be divisible by ``patch_size``. Grayscale
@@ -216,3 +218,29 @@ class ImageTokenizer(Tokenizer):
         return _decode_image_3d(
             token_array, height, width, channels, self.patch_size, self.levels
         )
+
+    @property
+    def vocab_size(self) -> int:
+        return self.levels
+
+    @classmethod
+    def load(cls, stm: io.IOBase) -> "ImageTokenizer":
+        payload = pickle.load(stm)
+        if payload.get("type") != "ImageTokenizer":
+            raise ValueError("invalid ImageTokenizer data")
+        tokenizer = cls(patch_size=payload["patch_size"], levels=payload["levels"])
+        shape = payload["shape"]
+        tokenizer._shape = None if shape is None else tuple(shape)
+        return tokenizer
+
+    def dump(self, stm: io.IOBase) -> io.IOBase:
+        pickle.dump(
+            {
+                "type": "ImageTokenizer",
+                "patch_size": self.patch_size,
+                "levels": self.levels,
+                "shape": None if self._shape is None else list(self._shape),
+            },
+            stm,
+        )
+        return stm

@@ -6,6 +6,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from fourier_net import tokenizers
+
 
 UNKNOWN_TOKEN = "\0"
 CONVERSATION_DATASET = "shi3z/Japanese_Wikipedia_Conversation"
@@ -15,24 +17,6 @@ DATASET_CHOICES = {
     "2": ("日本語Wikipedia本文", "izumi-lab/wikipedia-ja-20230720"),
     "3": ("カスタムHugging Faceデータセット", None),
 }
-
-
-class CharTokenizer:
-
-    def __init__(self, text):
-        chars = sorted(set(text) - {UNKNOWN_TOKEN}) + [UNKNOWN_TOKEN]
-        self.vocab_size = len(chars)
-        self.stoi = {ch: i for i, ch in enumerate(chars)}
-        self.itos = {i: ch for i, ch in enumerate(chars)}
-
-    def encode(self, s):
-        unknown_id = self.stoi[UNKNOWN_TOKEN]
-        return [self.stoi.get(c, unknown_id) for c in s]
-
-    def decode(self, l):
-        return "".join(
-            self.itos[i] for i in l if self.itos[i] != UNKNOWN_TOKEN
-        )
 
 
 def load_japanese_conversations(max_conversations=500):
@@ -579,7 +563,7 @@ def train_model(
 
 
 def load_or_train_model(
-    tokenizer,
+    tokenizer: tokenizers._Tokenizer,
     data,
     device,
     target_loss,
@@ -593,6 +577,8 @@ def load_or_train_model(
     target_loss_patience=3,
     dataset_name=CONVERSATION_DATASET,
 ):
+    tokenizer_data = tokenizer.dumps()
+    tokenizer_type = f"{type(tokenizer).__module__}.{type(tokenizer).__qualname__}"
     upper_loss = estimate_unigram_ce(data)
     if upper_loss <= target_loss:
         upper_loss = target_loss + 1.0
@@ -607,6 +593,8 @@ def load_or_train_model(
         "model_version": 8,
         "dataset_name": dataset_name,
         "conversation_format_version": CONVERSATION_FORMAT_VERSION,
+        "tokenizer_sha256": hashlib.sha256(tokenizer_data).hexdigest(),
+        "tokenizer_type": tokenizer_type,
         "vocab_size": tokenizer.vocab_size,
         "initial_embed_dim": initial_embed_dim,
         "compression_ratio": compression_ratio,
@@ -633,11 +621,19 @@ def load_or_train_model(
     ).to(device)
     if cache_path.is_file():
         checkpoint = torch.load(cache_path, map_location=device, weights_only=True)
+        cached_tokenizer = None
         for key, value in static_metadata.items():
             if key in {"final_embed_dim", "final_num_layers", "final_max_len"}:
                 continue
             if checkpoint.get("metadata", {}).get(key) != value:
                 raise RuntimeError(f"Training cache metadata mismatch: {cache_path}")
+            if checkpoint.get("tokenizer_type") != tokenizer_type:
+                raise RuntimeError(f"Training cache tokenizer mismatch: {cache_path}")
+            cached_tokenizer_data = checkpoint.get("tokenizer")
+            if not isinstance(cached_tokenizer_data, bytes):
+                raise RuntimeError(f"Training cache does not contain a tokenizer: {cache_path}")
+            cached_tokenizer = type(tokenizer).loads(cached_tokenizer_data)
+        assert cached_tokenizer != None
         model = SpectralCompressedLM(
             tokenizer.vocab_size,
             embed_dim=checkpoint["metadata"]["final_embed_dim"],
@@ -647,7 +643,7 @@ def load_or_train_model(
         ).to(device)
         model.load_state_dict(checkpoint["state_dict"])
         print(f"同一の学習条件のキャッシュを読み込みました: {cache_path}")
-        return model
+        return model, cached_tokenizer
 
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     model, epoch = train_model(
@@ -670,13 +666,15 @@ def load_or_train_model(
     metadata["epochs"] = epoch
     checkpoint = {
         "metadata": metadata,
+        "tokenizer_type": tokenizer_type,
+        "tokenizer": tokenizer_data,
         "state_dict": {name: tensor.detach().cpu() for name, tensor in model.state_dict().items()},
     }
     temporary_path = cache_path.with_suffix(".tmp")
     torch.save(checkpoint, temporary_path)
     temporary_path.replace(cache_path)
     print(f"学習済みモデルをキャッシュしました: {cache_path}")
-    return model
+    return model, tokenizer
 
 
 @torch.no_grad()
@@ -782,7 +780,7 @@ def benchmark():
         f"自動推定した学習上限loss（unigram CE）: {upper_loss:.4f}; "
         f"許容帯: [{target_loss:.4f}, {upper_loss:.4f}]"
     )
-    model = load_or_train_model(
+    model, tokenizer = load_or_train_model(
         tokenizer,
         data,
         device,

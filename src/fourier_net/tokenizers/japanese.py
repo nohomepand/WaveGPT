@@ -1,10 +1,12 @@
+import io
+import pickle
 from collections import Counter
 from typing import Iterable, Sequence
 
 import numpy as np
 from numba import njit
 
-from .base import Tokenizer
+from .base import _Tokenizer
 
 @njit(cache=True)
 def _apply_bpe_jit(sequence: np.ndarray, left: np.ndarray, right: np.ndarray, new_value: np.ndarray) -> tuple[np.ndarray, int]:
@@ -88,13 +90,13 @@ def _expand_internal_jit(tokens: np.ndarray, left: np.ndarray, right: np.ndarray
     return output, output_size
 
 
-class JapaneseTokenizer(Tokenizer):
+class JapaneseTokenizer(_Tokenizer):
     """A character/BPE tokenizer with Numba-JIT encode and merge cores."""
 
     def __init__(self, vocab_size: int = 8000, unk_token: str = "<unk>"):
         if vocab_size < 4:
             raise ValueError("vocab_size must be at least 4")
-        self.vocab_size = vocab_size
+        self._vocab_size_limit = vocab_size
         self.unk_token = unk_token
         self.special_tokens = ("<pad>", "<unk>", "<bos>", "<eos>")
         self.pad_id, self.unk_id, self.bos_id, self.eos_id = range(4)
@@ -111,11 +113,15 @@ class JapaneseTokenizer(Tokenizer):
         self._synthetic = np.empty(0, dtype=np.int64)
         self._synthetic_ids = np.empty(0, dtype=np.int64)
 
+    @property
+    def vocab_size(self) -> int:
+        return len(self.token_to_id)
+
     def _ensure_character_vocabulary(self, text: str) -> None:
         """Register unseen characters for unfitted character-tokenizer fallback."""
         changed = False
         for char in text:
-            if char not in self.token_to_id and len(self.token_to_id) < self.vocab_size:
+            if char not in self.token_to_id and len(self.token_to_id) < self._vocab_size_limit:
                 self.token_to_id[char] = len(self.token_to_id)
                 changed = True
         if not changed:
@@ -171,13 +177,13 @@ class JapaneseTokenizer(Tokenizer):
             raise ValueError("texts must contain at least one non-empty string")
 
         if num_merges is None:
-            num_merges = max(0, self.vocab_size - len(self.special_tokens))
+            num_merges = max(0, self._vocab_size_limit - len(self.special_tokens))
 
         left: list[int] = []
         right: list[int] = []
         new_value: list[int] = []
 
-        for _ in range(min(num_merges, self.vocab_size - len(self.special_tokens))):
+        for _ in range(min(num_merges, self._vocab_size_limit - len(self.special_tokens))):
             pair_counts: Counter[tuple[int, int]] = Counter()
             for sequence in corpus:
                 for left_codepoint, right_codepoint in zip(sequence[:-1], sequence[1:]):
@@ -229,7 +235,7 @@ class JapaneseTokenizer(Tokenizer):
             vocabulary.add(self._internal_text(int(synthetic)))
 
         ordered = list(self.special_tokens)
-        ordered.extend(sorted(vocabulary - set(self.special_tokens))[: self.vocab_size - len(ordered)])
+        ordered.extend(sorted(vocabulary - set(self.special_tokens))[: self._vocab_size_limit - len(ordered)])
         self.token_to_id = {token: token_id for token_id, token in enumerate(ordered)}
         self.id_to_token = {token_id: token for token, token_id in self.token_to_id.items()}
 
@@ -356,3 +362,42 @@ class JapaneseTokenizer(Tokenizer):
             elif int(codepoint) in self._merge_new:
                 chars.append(self._internal_text(int(codepoint)))
         return "".join(chars)
+
+    @classmethod
+    def load(cls, stm: io.IOBase) -> "JapaneseTokenizer":
+        payload = pickle.load(stm)
+        if payload.get("type") != "JapaneseTokenizer":
+            raise ValueError("invalid JapaneseTokenizer data")
+        tokenizer = cls(vocab_size=payload["vocab_size"], unk_token=payload["unk_token"])
+        tokenizer.token_to_id = payload["token_to_id"]
+        tokenizer.id_to_token = payload["id_to_token"]
+        tokenizer.merges = [tuple(merge) for merge in payload["merges"]]
+        tokenizer._merge_left = np.array(payload["merge_left"], dtype=np.int64)
+        tokenizer._merge_right = np.array(payload["merge_right"], dtype=np.int64)
+        tokenizer._merge_new = np.array(payload["merge_new"], dtype=np.int64)
+        tokenizer._codepoints = np.array(payload["codepoints"], dtype=np.int64)
+        tokenizer._codepoint_ids = np.array(payload["codepoint_ids"], dtype=np.int64)
+        tokenizer._synthetic = np.array(payload["synthetic"], dtype=np.int64)
+        tokenizer._synthetic_ids = np.array(payload["synthetic_ids"], dtype=np.int64)
+        return tokenizer
+
+    def dump(self, stm: io.IOBase) -> io.IOBase:
+        pickle.dump(
+            {
+                "type": "JapaneseTokenizer",
+                "vocab_size": self._vocab_size_limit,
+                "unk_token": self.unk_token,
+                "token_to_id": self.token_to_id,
+                "id_to_token": self.id_to_token,
+                "merges": self.merges,
+                "merge_left": self._merge_left.tolist(),
+                "merge_right": self._merge_right.tolist(),
+                "merge_new": self._merge_new.tolist(),
+                "codepoints": self._codepoints.tolist(),
+                "codepoint_ids": self._codepoint_ids.tolist(),
+                "synthetic": self._synthetic.tolist(),
+                "synthetic_ids": self._synthetic_ids.tolist(),
+            },
+            stm,
+        )
+        return stm
