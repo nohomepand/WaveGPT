@@ -133,10 +133,11 @@ class LanguageTokenizer(_Tokenizer):
         self,
         cache_dir: str | Path = "./data/dual_spectral_diffusion_v2_tokens",
         vocab_size: int | None = None,
+        disk_write_threshold: None | int = 32 * 1024 * 1024, # in-memory cache,
     ):
         self.cache_dir = Path(cache_dir)
         self.cache_dir.parent.mkdir(parents=True, exist_ok=True)
-        self.cache = Cache(str(self.cache_dir))
+        self.cache = Cache(str(self.cache_dir), disk_write_threshold=disk_write_threshold)
         self._vocab_size_limit = vocab_size
         self._lock = threading.RLock()
         self._pair_to_id: dict[tuple[int, str], int] = {(0, ""): 0}

@@ -12,11 +12,45 @@ from fourier_net import tokenizers
 UNKNOWN_TOKEN = "\0"
 CONVERSATION_DATASET = "shi3z/Japanese_Wikipedia_Conversation"
 CONVERSATION_FORMAT_VERSION = 2
+TOKENIZER_STATE_CACHE_VERSION = 1
 DATASET_CHOICES = {
     "1": ("会話型Wikipedia QA", "shi3z/Japanese_Wikipedia_Conversation"),
     "2": ("日本語Wikipedia本文", "izumi-lab/wikipedia-ja-20230720"),
     "3": ("カスタムHugging Faceデータセット", None),
 }
+
+
+def load_or_fit_tokenizer(tokenizer, text, cache_dir: Path):
+    tokenizer_type = f"{type(tokenizer).__module__}.{type(tokenizer).__qualname__}"
+    initial_state = tokenizer.dumps()
+    cache_metadata = {
+        "cache_version": TOKENIZER_STATE_CACHE_VERSION,
+        "dataset_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+        "initial_state_sha256": hashlib.sha256(initial_state).hexdigest(),
+        "tokenizer_type": tokenizer_type,
+        "fit_options": {"num_merges": None},
+    }
+    cache_key = hashlib.sha256(
+        json.dumps(cache_metadata, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    cache_path = cache_dir / f"{cache_key}.tokenizer"
+
+    if cache_path.is_file():
+        cached_state = cache_path.read_bytes()
+        restored_tokenizer = type(tokenizer).loads(cached_state)
+        close = getattr(tokenizer, "close", None)
+        if callable(close):
+            close()
+        print(f"同一入力のTokenizer状態をキャッシュから復元しました: {cache_path}")
+        return restored_tokenizer
+
+    tokenizer.fit(text)
+    temporary_path = cache_path.with_suffix(".tmp")
+    temporary_path.write_bytes(tokenizer.dumps())
+    temporary_path.replace(cache_path)
+    print(f"Tokenizer状態をキャッシュしました: {cache_path}")
+    return tokenizer
 
 
 def load_japanese_conversations(max_conversations=500):
@@ -26,7 +60,7 @@ def load_japanese_conversations(max_conversations=500):
     cache_root = (
         Path(__file__).resolve().parents[2]
         / "data"
-        / "eval5_cache"
+        / "eval6_cache"
         / "conversations"
     )
     cache_root.mkdir(parents=True, exist_ok=True)
@@ -85,7 +119,7 @@ def load_wikipedia_texts(max_documents=1000):
     cache_root = (
         Path(__file__).resolve().parents[2]
         / "data"
-        / "eval5_cache"
+        / "eval6_cache"
         / "wikipedia"
     )
     cache_root.mkdir(parents=True, exist_ok=True)
@@ -397,7 +431,6 @@ def train_model(
     validation_data,
     device,
     target_loss,
-    upper_loss,
     resize_mode,
     max_embed_dim,
     seq_len=64,
@@ -488,7 +521,7 @@ def train_model(
               f"embed_dim={model.embed_dim} "
               f"comp_dim={model.comp_dim} block_size={model.blocks[0].block_size}")
 
-        in_healthy_band = target_loss <= mean_loss <= upper_loss
+        in_healthy_band = mean_loss <= target_loss
         if in_healthy_band and validation_improved:
             healthy_streak += 1
             expansion_streak = 0
@@ -518,8 +551,7 @@ def train_model(
             and stage_epoch >= min_epochs_per_stage
         ):
             print(
-                f"loss {mean_loss:.4f} が許容帯 "
-                f"[{target_loss:.4f}, {upper_loss:.4f}] に到達し、"
+                f"loss {mean_loss:.4f} <= {target_loss:.4f} に到達し、"
                 "held-out lossも連続改善したため、このステージの学習を終了します"
             )
             return model, epoch
@@ -536,7 +568,7 @@ def train_model(
             target_max_len = min(max_position_len, model.freq_pos_embed.shape[0] * 2)
             print(
                 f"loss {mean_loss:.4f} が許容帯 "
-                f"[{target_loss:.4f}, {upper_loss:.4f}] 外に {target_loss_patience} epoch連続し、"
+                f"{target_loss:.4f} 以上に {target_loss_patience} epoch連続し、"
                 "ステージ内の最低学習数も満たしたため、ブロックを "
                 f"{model.embed_dim}->{model.embed_dim * 2} に拡張し、"
                 f"layers={len(model.blocks)}->{target_num_layers}、"
@@ -579,9 +611,6 @@ def load_or_train_model(
 ):
     tokenizer_data = tokenizer.dumps()
     tokenizer_type = f"{type(tokenizer).__module__}.{type(tokenizer).__qualname__}"
-    upper_loss = estimate_unigram_ce(data)
-    if upper_loss <= target_loss:
-        upper_loss = target_loss + 1.0
     validation_fraction = 0.1
     seq_len = 64
     split_index = int(data.numel() * (1.0 - validation_fraction))
@@ -601,7 +630,6 @@ def load_or_train_model(
         "num_layers": num_layers,
         "max_len": max_len,
         "target_loss": target_loss,
-        "upper_loss": upper_loss,
         "validation_fraction": validation_fraction,
         "seq_len": seq_len,
         "train_token_count": int(train_data.numel()),
@@ -614,7 +642,7 @@ def load_or_train_model(
     cache_key = hashlib.sha256(
         json.dumps(static_metadata, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()[:20]
-    cache_path = Path(__file__).resolve().parents[2] / "data" / "eval5_cache" / cache_key / "model.pt"
+    cache_path = Path(__file__).resolve().parents[2] / "data" / "eval6_cache" / cache_key / "model.pt"
 
     model = SpectralCompressedLM(
         tokenizer.vocab_size, initial_embed_dim, compression_ratio, num_layers, max_len
@@ -652,7 +680,6 @@ def load_or_train_model(
         validation_data,
         device,
         target_loss,
-        upper_loss,
         resize_mode,
         max_embed_dim,
         seq_len=seq_len,
@@ -678,7 +705,7 @@ def load_or_train_model(
 
 
 @torch.no_grad()
-def complete(model, tokenizer, prompt, device, max_new_tokens=160):
+def complete(model, tokenizer: tokenizers._Tokenizer, prompt, device, max_new_tokens=160):
     token_ids = tokenizer.encode(prompt)
     if not token_ids:
         raise ValueError("Prompt must contain at least one character")
@@ -725,7 +752,7 @@ def _read_positive_int(prompt, default):
 
 def benchmark():
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"=== eval5 日本語データで自動拡張学習: {device} ===")
+    print(f"=== eval6 日本語データで自動拡張学習: {device} ===")
     print("データセットを選択してください:")
     for key, (label, dataset_name) in DATASET_CHOICES.items():
         suffix = dataset_name or "データセット名を入力"
@@ -750,8 +777,14 @@ def benchmark():
 
     conversation_text = "\n".join(source_texts)
     from .tokenizers import language, japanese
-    tokenizer = japanese.JapaneseTokenizer() # language.LanguageTokenizer() # CharTokenizer(conversation_text)
-    tokenizer.fit(conversation_text)
+    tokenizer = japanese.JapaneseTokenizer()
+    # tokenizer = language.LanguageTokenizer()
+    tokenizer_cache_dir = (
+        Path(__file__).resolve().parents[2]
+        / "data"
+        / "tokenizers_cache"
+    )
+    tokenizer = load_or_fit_tokenizer(tokenizer, conversation_text, tokenizer_cache_dir)
     data = torch.tensor(tokenizer.encode(conversation_text), dtype=torch.long)
     print(f"学習データ: {len(source_texts)} 件 / {data.numel():,} 文字 / 語彙数 {tokenizer.vocab_size:,}")
     print(f"データソース: {source_label}")
@@ -776,9 +809,11 @@ def benchmark():
     upper_loss = estimate_unigram_ce(data)
     if upper_loss <= target_loss:
         upper_loss = target_loss + 1.0
+    target_loss = min(target_loss, upper_loss)
     print(
         f"自動推定した学習上限loss（unigram CE）: {upper_loss:.4f}; "
         f"許容帯: [{target_loss:.4f}, {upper_loss:.4f}]"
+        f"target_loss={target_loss:.4f}"
     )
     model, tokenizer = load_or_train_model(
         tokenizer,
@@ -790,6 +825,7 @@ def benchmark():
         min_epochs_per_stage=min_epochs_per_stage,
         target_loss_patience=target_loss_patience,
         dataset_name=source_label,
+        compression_ratio=1.0,
     )
     print("終了するには /exit または /quit を入力してください。")
 

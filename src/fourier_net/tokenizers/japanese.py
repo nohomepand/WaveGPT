@@ -1,9 +1,13 @@
 import io
+import json
 import pickle
+import tempfile
 from collections import Counter
-from typing import Iterable, Sequence
+from pathlib import Path
+from typing import Any, Iterable, Sequence
 
 import numpy as np
+from diskcache_rs import Cache
 from numba import njit
 
 from .base import _Tokenizer
@@ -93,17 +97,31 @@ def _expand_internal_jit(tokens: np.ndarray, left: np.ndarray, right: np.ndarray
 class JapaneseTokenizer(_Tokenizer):
     """A character/BPE tokenizer with Numba-JIT encode and merge cores."""
 
-    def __init__(self, vocab_size: int = 8000, unk_token: str = "<unk>"):
+    def __init__(
+        self,
+        vocab_size: int = 8000,
+        unk_token: str = "<unk>",
+        cache_dir: str | Path = "./data/japanese_tokenizer_cache",
+        disk_write_threshold: None | int = 32 * 1024 * 1024,
+    ):
         if vocab_size < 4:
             raise ValueError("vocab_size must be at least 4")
         self._vocab_size_limit = vocab_size
         self.unk_token = unk_token
         self.special_tokens = ("<pad>", "<unk>", "<bos>", "<eos>")
         self.pad_id, self.unk_id, self.bos_id, self.eos_id = range(4)
-        self.token_to_id: dict[str, int] = {
-            token: token_id for token_id, token in enumerate(self.special_tokens)
-        }
-        self.id_to_token = {token_id: token for token, token_id in self.token_to_id.items()}
+        self.cache_dir = Path(cache_dir)
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self._cache_temp_dir = tempfile.TemporaryDirectory(
+            prefix="japanese-tokenizer-",
+            dir=self.cache_dir,
+        )
+        self.cache = Cache(
+            self._cache_temp_dir.name,
+            disk_write_threshold=disk_write_threshold,
+        )
+        self._vocab_size = 0
+        self._store_vocabulary(self.special_tokens)
         self.merges: list[tuple[str, str]] = []
         self._merge_left = np.empty(0, dtype=np.int64)
         self._merge_right = np.empty(0, dtype=np.int64)
@@ -115,29 +133,64 @@ class JapaneseTokenizer(_Tokenizer):
 
     @property
     def vocab_size(self) -> int:
-        return len(self.token_to_id)
+        return self._vocab_size
+
+    @staticmethod
+    def _token_key(token: str) -> str:
+        return "token." + json.dumps(token, ensure_ascii=False, separators=(",", ":"))
+
+    @staticmethod
+    def _id_key(token_id: int) -> str:
+        return f"id.{token_id}"
+
+    def _token_id(self, token: str) -> int | None:
+        value = self.cache.get(self._token_key(token))
+        return int(value) if value is not None else None
+
+    def _token_for_id(self, token_id: int) -> str | None:
+        value = self.cache.get(self._id_key(token_id))
+        return str(value) if value is not None else None
+
+    def _store_vocabulary(self, tokens: Sequence[str]) -> None:
+        self.cache.clear()
+        self._vocab_size = len(tokens)
+        for token_id, token in enumerate(tokens):
+            self.cache.set(self._token_key(token), token_id)
+            self.cache.set(self._id_key(token_id), token)
+
+    def _vocabulary_by_token(self) -> dict[str, int]:
+        return {
+            token: token_id
+            for token_id in range(self._vocab_size)
+            if (token := self._token_for_id(token_id)) is not None
+        }
+
+    def _vocabulary_by_id(self) -> dict[int, str]:
+        return {
+            token_id: token
+            for token_id in range(self._vocab_size)
+            if (token := self._token_for_id(token_id)) is not None
+        }
+
+    @property
+    def token_to_id(self) -> dict[str, int]:
+        return self._vocabulary_by_token()
+
+    @property
+    def id_to_token(self) -> dict[int, str]:
+        return self._vocabulary_by_id()
 
     def _ensure_character_vocabulary(self, text: str) -> None:
         """Register unseen characters for unfitted character-tokenizer fallback."""
-        changed = False
         for char in text:
-            if char not in self.token_to_id and len(self.token_to_id) < self._vocab_size_limit:
-                self.token_to_id[char] = len(self.token_to_id)
-                changed = True
-        if not changed:
-            return
-
-        self.id_to_token = {token_id: token for token, token_id in self.token_to_id.items()}
-        codepoint_chars = [
-            token
-            for token in self.token_to_id
-            if token not in self.special_tokens and len(token) == 1
-        ]
-        self._codepoints = np.array([ord(token) for token in codepoint_chars], dtype=np.int64)
-        self._codepoint_ids = np.array(
-            [self.token_to_id[token] for token in codepoint_chars],
-            dtype=np.int64,
-        )
+            if self._token_id(char) is not None or self._vocab_size >= self._vocab_size_limit:
+                continue
+            token_id = self._vocab_size
+            self._vocab_size += 1
+            self.cache.set(self._token_key(char), token_id)
+            self.cache.set(self._id_key(token_id), char)
+            self._codepoints = np.append(self._codepoints, ord(char))
+            self._codepoint_ids = np.append(self._codepoint_ids, token_id)
 
     @staticmethod
     def _flat_offsets(corpus: list[np.ndarray]) -> tuple[np.ndarray, np.ndarray]:
@@ -236,16 +289,21 @@ class JapaneseTokenizer(_Tokenizer):
 
         ordered = list(self.special_tokens)
         ordered.extend(sorted(vocabulary - set(self.special_tokens))[: self._vocab_size_limit - len(ordered)])
-        self.token_to_id = {token: token_id for token_id, token in enumerate(ordered)}
-        self.id_to_token = {token_id: token for token, token_id in self.token_to_id.items()}
+        self._store_vocabulary(ordered)
 
         codepoint_chars = [token for token in ordered if token and len(token) == 1 and ord(token) > 0]
         self._codepoints = np.array([ord(token) for token in codepoint_chars], dtype=np.int64)
-        self._codepoint_ids = np.array([self.token_to_id[token] for token in codepoint_chars], dtype=np.int64)
+        self._codepoint_ids = np.array(
+            [self._token_id(token) for token in codepoint_chars],
+            dtype=np.int64,
+        )
         synthetic_strings = [self._internal_text(int(token)) for token in self._merge_new]
         self._synthetic = self._merge_new.copy()
         self._synthetic_ids = np.array(
-            [self.token_to_id.get(token, self.unk_id) for token in synthetic_strings],
+            [
+                token_id if (token_id := self._token_id(token)) is not None else self.unk_id
+                for token in synthetic_strings
+            ],
             dtype=np.int64,
         )
         return self
@@ -286,8 +344,8 @@ class JapaneseTokenizer(_Tokenizer):
         internal = self._apply_bpe(text)
         if len(text) < 256:
             synthetic_to_id = {
-                int(synthetic): self.token_to_id.get(self._internal_text(int(synthetic)), self.unk_id)
-                for synthetic in self._synthetic
+                int(synthetic): int(token_id)
+                for synthetic, token_id in zip(self._synthetic, self._synthetic_ids)
             }
             codepoint_to_id = {
                 int(codepoint): int(token_id)
@@ -364,13 +422,26 @@ class JapaneseTokenizer(_Tokenizer):
         return "".join(chars)
 
     @classmethod
-    def load(cls, stm: io.IOBase) -> "JapaneseTokenizer":
+    def load(
+        cls,
+        stm: io.IOBase,
+        cache_dir: str | Path = "./data/japanese_tokenizer_cache",
+        disk_write_threshold: None | int = 32 * 1024 * 1024,
+    ) -> "JapaneseTokenizer":
         payload = pickle.load(stm)
         if payload.get("type") != "JapaneseTokenizer":
             raise ValueError("invalid JapaneseTokenizer data")
-        tokenizer = cls(vocab_size=payload["vocab_size"], unk_token=payload["unk_token"])
-        tokenizer.token_to_id = payload["token_to_id"]
-        tokenizer.id_to_token = payload["id_to_token"]
+        tokenizer = cls(
+            vocab_size=payload["vocab_size"],
+            unk_token=payload["unk_token"],
+            cache_dir=cache_dir,
+            disk_write_threshold=disk_write_threshold,
+        )
+        ordered_tokens = [
+            payload["id_to_token"][token_id]
+            for token_id in range(len(payload["id_to_token"]))
+        ]
+        tokenizer._store_vocabulary(ordered_tokens)
         tokenizer.merges = [tuple(merge) for merge in payload["merges"]]
         tokenizer._merge_left = np.array(payload["merge_left"], dtype=np.int64)
         tokenizer._merge_right = np.array(payload["merge_right"], dtype=np.int64)
@@ -387,8 +458,8 @@ class JapaneseTokenizer(_Tokenizer):
                 "type": "JapaneseTokenizer",
                 "vocab_size": self._vocab_size_limit,
                 "unk_token": self.unk_token,
-                "token_to_id": self.token_to_id,
-                "id_to_token": self.id_to_token,
+                "token_to_id": self._vocabulary_by_token(),
+                "id_to_token": self._vocabulary_by_id(),
                 "merges": self.merges,
                 "merge_left": self._merge_left.tolist(),
                 "merge_right": self._merge_right.tolist(),
@@ -401,3 +472,15 @@ class JapaneseTokenizer(_Tokenizer):
             stm,
         )
         return stm
+
+    def close(self) -> None:
+        try:
+            self.cache.close()
+        finally:
+            self._cache_temp_dir.cleanup()
+
+    def __enter__(self) -> "JapaneseTokenizer":
+        return self
+
+    def __exit__(self, exc_type: Any, exc_value: Any, traceback: Any) -> None:
+        self.close()
