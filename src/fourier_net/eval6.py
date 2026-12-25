@@ -777,7 +777,7 @@ def benchmark():
 
     conversation_text = "\n".join(source_texts)
     from .tokenizers import language, japanese
-    tokenizer = japanese.JapaneseTokenizer()
+    tokenizer = japanese.JapaneseTokenizer(vocab_size=8)
     # tokenizer = language.LanguageTokenizer()
     tokenizer_cache_dir = (
         Path(__file__).resolve().parents[2]
@@ -806,13 +806,13 @@ def benchmark():
     min_epochs_per_stage = _read_positive_int("各サイズでの最低学習epoch数", 5)
     target_loss_patience = _read_positive_int("拡張判定に必要なloss閾値連続回数", 3)
 
-    upper_loss = estimate_unigram_ce(data)
-    if upper_loss <= target_loss:
-        upper_loss = target_loss + 1.0
-    target_loss = min(target_loss, upper_loss)
+    # upper_loss = estimate_unigram_ce(data)
+    # if upper_loss <= target_loss:
+    #     upper_loss = target_loss + 1.0
+    # target_loss = min(target_loss, upper_loss)
     print(
-        f"自動推定した学習上限loss（unigram CE）: {upper_loss:.4f}; "
-        f"許容帯: [{target_loss:.4f}, {upper_loss:.4f}]"
+        # f"自動推定した学習上限loss（unigram CE）: {upper_loss:.4f}; "
+        # f"許容帯: [{target_loss:.4f}, {upper_loss:.4f}]"
         f"target_loss={target_loss:.4f}"
     )
     model, tokenizer = load_or_train_model(
