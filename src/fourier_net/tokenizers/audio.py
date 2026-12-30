@@ -1,184 +1,368 @@
-import math
-import io
-import pickle
-from collections.abc import Sequence
-from typing import Any
+from __future__ import annotations
+
+from collections.abc import Mapping
+from pathlib import Path
+import tempfile
+from types import MappingProxyType
+from typing import Any, ClassVar
 
 import numpy as np
-from numba import njit
 
-from .base import _Tokenizer
+from .tokenizer import (
+    BundleManifest,
+    DEFAULT_DISK_WRITE_THRESHOLD,
+    MAX_MEMORY_BUDGET_BYTES,
+    SCHEMA_VERSION,
+    TokenIds,
+    _Decoder,
+    _Encoder,
+    _HAS_TORCH,
+    canonical_params_hash,
+    dct_1d,
+    dct_1d_torch,
+    encode_msgpack_or_json,
+    ensure_1d_ids,
+    freeze_status,
+    idct_1d,
+    idct_1d_torch,
+    is_cuda_available,
+    open_disk_cache,
+    read_portable_bundle,
+    resolve_device,
+    write_portable_bundle,
+)
 
-
-@njit(cache=True)
-def _encode_audio(samples: np.ndarray, mu: float, max_abs: float, signed: bool) -> np.ndarray:
-    tokens = np.empty(samples.size, dtype=np.float16)
-    token_scale = 65535.0
-    token_midpoint = token_scale / 2.0
-    log_mu = math.log1p(mu)
-    for i in range(samples.size):
-        x = samples.flat[i] / max_abs
-        if x > 1.0:
-            x = 1.0
-        elif x < -1.0:
-            x = -1.0
-        if not signed:
-            x = 2.0 * x - 1.0
-
-        magnitude = math.log1p(mu * abs(x)) / log_mu
-        if x >= 0.0:
-            encoded = token_midpoint + token_midpoint * magnitude
-        else:
-            encoded = token_midpoint - token_midpoint * magnitude
-        token = int(round(encoded))
-        if token < 0:
-            token = 0
-        elif token > 65535:
-            token = 65535
-        tokens[i] = token
-    return tokens
+if _HAS_TORCH:
+    import torch  # type: ignore
 
 
-@njit(cache=True)
-def _decode_audio(tokens: np.ndarray, mu: float, max_abs: float, signed: bool) -> np.ndarray:
-    decoded = np.empty(tokens.size, dtype=np.float64)
-    token_scale = 65535.0
-    token_midpoint = token_scale / 2.0
-    for i in range(tokens.size):
-        y = (float(tokens[i]) - token_midpoint) / token_midpoint
-        if y >= 0.0:
-            sign = 1.0
-        else:
-            sign = -1.0
-        magnitude = ((1.0 + mu) ** abs(y) - 1.0) / mu
-        value = sign * magnitude
-        if not signed:
-            value = (value + 1.0) / 2.0
-        decoded[i] = value * max_abs
-    return decoded
+class AudioDCT1Encoder(_Encoder):
+    """Time-frequency audio encoder using GPU-fused DCT-I + quantization when CUDA is available."""
 
-
-def _as_float_array(value: Any) -> tuple[np.ndarray, np.dtype]:
-    if hasattr(value, "detach"):
-        value = value.detach().cpu()
-    if hasattr(value, "numpy"):
-        value = value.numpy()
-    array = np.asarray(value)
-    if not np.issubdtype(array.dtype, np.number):
-        raise TypeError("audio data must be numeric")
-    return np.asarray(array, dtype=np.float64), array.dtype
-
-
-class AudioTokenizer(_Tokenizer):
-    """Encode PCM audio as 8-bit mu-law tokens."""
+    tokenizer_type: ClassVar[str] = "audio_dct1_v4"
 
     def __init__(
         self,
+        frame_size: int = 512,
         channels: int = 1,
-        sample_rate: int = 44100,
-        bits_per_sample: int = 16,
-        signed: bool = True,
-        mu: int = 255,
-        max_abs: float = 1.0,
-        *,
-        sampling_rate: int | None = None,
-    ):
-        if sampling_rate is not None:
-            sample_rate = sampling_rate
-        if isinstance(channels, bool) or not isinstance(channels, (int, np.integer)) or channels < 1:
-            raise ValueError("channels must be a positive integer")
-        if isinstance(sample_rate, bool) or not isinstance(sample_rate, (int, np.integer, float)) or sample_rate <= 0:
-            raise ValueError("sample_rate must be positive")
-        if isinstance(bits_per_sample, bool) or not isinstance(bits_per_sample, (int, np.integer)) or not 1 <= bits_per_sample <= 64:
-            raise ValueError("bits_per_sample must be an integer between 1 and 64")
-        if mu < 1:
-            raise ValueError("mu must be positive")
-        if max_abs <= 0:
-            raise ValueError("max_abs must be positive")
+        sample_rate: int = 16000,
+        levels: int = 256,
+        coeff_clip: float = 8.0,
+        keep_ratio: float = 1.0,
+        device: str = "auto",
+        cuda_batch_frames: int = 2048,
+        cache_dir: str | Path = "./data/audio_encoder_cache",
+        disk_write_threshold: int | None = DEFAULT_DISK_WRITE_THRESHOLD,
+    ) -> None:
+        if frame_size < 4:
+            raise ValueError("frame_size must be >= 4 for DCT-I")
+        if channels < 1:
+            raise ValueError("channels must be >= 1")
+        if levels < 2:
+            raise ValueError("levels must be >= 2")
+        if not (0.0 < keep_ratio <= 1.0):
+            raise ValueError("keep_ratio must be in (0.0, 1.0]")
+        self.frame_size = int(frame_size)
         self.channels = int(channels)
         self.sample_rate = int(sample_rate)
-        self.bits_per_sample = int(bits_per_sample)
-        self.signed = bool(signed)
-        self.mu = mu
-        self.max_abs = max_abs
-        self._shape: tuple[int, ...] | None = None
+        self.levels = int(levels)
+        self.coeff_clip = float(coeff_clip)
+        self.keep_ratio = float(keep_ratio)
+        self.keep_bins = max(1, min(self.frame_size, int(round(self.frame_size * self.keep_ratio))))
+        self.device = resolve_device(device)
+        self.cuda_batch_frames = max(1, int(cuda_batch_frames))
 
-    def encode(self, samples: Any) -> np.ndarray:
-        array, dtype = _as_float_array(samples)
-        if array.ndim == 1:
-            if self.channels != 1:
-                raise ValueError("1D audio requires exactly one channel")
-        elif array.ndim == 2:
-            if array.shape[1] != self.channels:
-                raise ValueError(f"audio must have {self.channels} channel(s)")
-        else:
-            raise ValueError("audio must be a 1D or channel-last 2D array")
+        self.cache_dir = Path(cache_dir)
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self.disk_write_threshold = disk_write_threshold
 
-        if np.issubdtype(dtype, np.integer):
-            if self.signed:
-                array = array / float(1 << (self.bits_per_sample - 1))
-            else:
-                array = array / float((1 << self.bits_per_sample) - 1)
-        self._shape = array.shape
-        if self.signed:
-            array = np.clip(array, -1.0, 1.0)
-        else:
-            array = np.clip(array, 0.0, 1.0)
-        return _encode_audio(array.ravel(), float(self.mu), float(self.max_abs), self.signed).reshape(array.shape)
-
-    def decode(self, tokens: Sequence[int] | np.ndarray) -> np.ndarray:
-        array = np.asarray(tokens)
-        if array.size == 0:
-            return np.empty((0,), dtype=np.float64)
-        if np.any(array < 0) or np.any(array > 65535):
-            raise ValueError("audio token must be in [0, 65535]")
-        decoded = _decode_audio(
-            array.astype(np.float64, copy=False).ravel(),
-            float(self.mu),
-            float(self.max_abs),
-            self.signed,
+        self._cache_temp_dir = tempfile.TemporaryDirectory(
+            prefix="audio-encoder-",
+            dir=str(self.cache_dir),
         )
-        if self._shape is not None:
-            return decoded.reshape(self._shape)
-        return decoded
+        self.cache = open_disk_cache(
+            self._cache_temp_dir.name,
+            disk_write_threshold=self.disk_write_threshold,
+        )
+
+        self.generation = 0
+        self._fitted = False
+        self._scale = np.full((self.channels, self.frame_size), self.coeff_clip, dtype=np.float64)
+        self._scale_t: Any = None
+        self._ema_count = 0
+        self._last_shape: tuple[int, int] | None = None
+
+    def _sync_scale_tensor(self) -> None:
+        if self.device.startswith("cuda") and _HAS_TORCH:
+            self._scale_t = torch.tensor(self._scale, device=self.device, dtype=torch.float32)
+
+    def _prepare_frames(self, data: Any) -> tuple[np.ndarray, int]:
+        arr = np.asarray(data, dtype=np.float32)
+        if arr.ndim == 1:
+            if self.channels != 1:
+                raise ValueError(f"Expected {self.channels} channels, got 1D array")
+            arr = arr[:, None]
+        elif arr.ndim != 2 or arr.shape[1] != self.channels:
+            raise ValueError(f"Expected shape (T,) or (T, {self.channels}), got {arr.shape}")
+        orig_len = arr.shape[0]
+        pad_len = (-orig_len) % self.frame_size
+        if pad_len:
+            arr = np.pad(arr, ((0, pad_len), (0, 0)), mode="edge")
+        frames = arr.reshape(-1, self.frame_size, self.channels)
+        return frames, orig_len
+
+    def fit(self, data: Any) -> None:
+        frames, _ = self._prepare_frames(data)
+        if self.device.startswith("cuda") and _HAS_TORCH:
+            with torch.inference_mode():
+                max_abs_t = torch.zeros((self.channels, self.frame_size), device=self.device, dtype=torch.float32)
+                for start in range(0, frames.shape[0], self.cuda_batch_frames):
+                    batch = torch.from_numpy(frames[start : start + self.cuda_batch_frames]).to(self.device)
+                    coeffs = dct_1d_torch(batch, dct_type=1, axis=1, device=self.device)
+                    batch_max = coeffs.abs().amax(dim=0).transpose(0, 1)
+                    max_abs_t = torch.maximum(max_abs_t, batch_max)
+                max_abs = np.maximum(max_abs_t.cpu().numpy().astype(np.float64), 1e-3)
+        else:
+            coeffs = dct_1d(frames, dct_type=1, axis=1)
+            max_abs = np.maximum(np.max(np.abs(coeffs), axis=0).T, 1e-3)
+
+        alpha = 0.2 if self._ema_count > 0 else 1.0
+        self._scale = (1.0 - alpha) * self._scale + alpha * max_abs
+        self._sync_scale_tensor()
+        self._ema_count += 1
+        self._fitted = True
+        self.generation += 1
+        self.cache.set(f"scale:{self.generation}", self._scale.tobytes())
+        self.cache.set("meta:generation", self.generation)
+
+    def encode(self, data: Any) -> TokenIds:
+        frames, orig_len = self._prepare_frames(data)
+        self._last_shape = (orig_len, self.channels)
+        if self.device.startswith("cuda") and _HAS_TORCH:
+            if self._scale_t is None:
+                self._sync_scale_tensor()
+            scale_kept = self._scale_t[:, : self.keep_bins].transpose(0, 1).unsqueeze(0)
+            chunks: list[np.ndarray] = []
+            with torch.inference_mode():
+                for start in range(0, frames.shape[0], self.cuda_batch_frames):
+                    batch = torch.from_numpy(frames[start : start + self.cuda_batch_frames]).to(self.device)
+                    coeffs = dct_1d_torch(batch, dct_type=1, axis=1, device=self.device)
+                    kept = coeffs[:, : self.keep_bins, :]
+                    normed = torch.clamp(kept / scale_kept, -1.0, 1.0)
+                    q = torch.round((normed + 1.0) * 0.5 * float(self.levels - 1)).to(torch.int64)
+                    chunks.append(q.reshape(-1).cpu().numpy())
+            return np.concatenate(chunks) if len(chunks) > 1 else chunks[0]
+
+        coeffs = dct_1d(frames, dct_type=1, axis=1)
+        kept = coeffs[:, : self.keep_bins, :]
+        scale_kept = self._scale[:, : self.keep_bins].T[None, :, :]
+        normed = np.clip(kept / scale_kept, -1.0, 1.0)
+        q = np.rint((normed + 1.0) * 0.5 * (self.levels - 1)).astype(np.int64)
+        return q.reshape(-1)
+
+    def getDecoder(self) -> "AudioDCT1Decoder":
+        params = {
+            "frame_size": self.frame_size,
+            "keep_bins": self.keep_bins,
+            "keep_ratio": self.keep_ratio,
+            "channels": self.channels,
+            "sample_rate": self.sample_rate,
+            "levels": self.levels,
+            "coeff_clip": self.coeff_clip,
+        }
+        decode_meta = {
+            "fitted": self._fitted,
+            "frame_size": self.frame_size,
+            "keep_bins": self.keep_bins,
+            "channels": self.channels,
+            "sample_rate": self.sample_rate,
+            "levels": self.levels,
+            "last_shape": list(self._last_shape) if self._last_shape else None,
+        }
+        manifest = BundleManifest(
+            schema_version=SCHEMA_VERSION,
+            tokenizer_type=self.tokenizer_type,
+            params_hash=canonical_params_hash(params),
+            generation=self.generation,
+            vocab_size=self.vocab_size,
+            serialization="json",
+            params=params,
+            decode_meta=decode_meta,
+        )
+        return AudioDCT1Decoder(
+            manifest=manifest,
+            scale=self._scale,
+            fitted=self._fitted,
+            device=self.device,
+            cuda_batch_frames=self.cuda_batch_frames,
+        )
 
     @property
     def vocab_size(self) -> int:
-        return 65536
+        return self.levels
 
     @property
-    def sampling_rate(self) -> int:
-        return self.sample_rate
+    def status(self) -> Mapping[str, Any]:
+        return {
+            "tokenizer_type": self.tokenizer_type,
+            "fitted": self._fitted,
+            "generation": self.generation,
+            "vocab_size": self.vocab_size,
+            "frame_size": self.frame_size,
+            "keep_bins": self.keep_bins,
+            "keep_ratio": self.keep_ratio,
+            "channels": self.channels,
+            "sample_rate": self.sample_rate,
+            "dct_type": 1,
+            "device": self.device,
+            "cuda_available": is_cuda_available(),
+            "ema_updates": self._ema_count,
+            "memory_budget_bytes": MAX_MEMORY_BUDGET_BYTES,
+            "disk_write_threshold": self.disk_write_threshold,
+        }
+
+    def save(self, path: Path | str) -> None:
+        params = {
+            "frame_size": self.frame_size,
+            "keep_bins": self.keep_bins,
+            "keep_ratio": self.keep_ratio,
+            "channels": self.channels,
+            "sample_rate": self.sample_rate,
+            "levels": self.levels,
+            "coeff_clip": self.coeff_clip,
+        }
+        decode_meta = {
+            "fitted": self._fitted,
+            "frame_size": self.frame_size,
+            "keep_bins": self.keep_bins,
+            "channels": self.channels,
+            "sample_rate": self.sample_rate,
+            "levels": self.levels,
+            "last_shape": list(self._last_shape) if self._last_shape else None,
+        }
+        payload_bytes, fmt = encode_msgpack_or_json(
+            {"fitted": self._fitted, "decode_meta": decode_meta}
+        )
+        manifest = BundleManifest(
+            schema_version=SCHEMA_VERSION,
+            tokenizer_type=self.tokenizer_type,
+            params_hash=canonical_params_hash(params),
+            generation=self.generation,
+            vocab_size=self.vocab_size,
+            serialization=fmt,
+            params=params,
+            decode_meta=decode_meta,
+        )
+        write_portable_bundle(path, manifest, payload_bytes, arrays={"scale": self._scale})
+
+    def close(self) -> None:
+        try:
+            self.cache.close()
+        finally:
+            self._cache_temp_dir.cleanup()
+
+    def __enter__(self) -> "AudioDCT1Encoder":
+        return self
+
+    def __exit__(self, exc_type: Any, exc_value: Any, traceback: Any) -> None:
+        self.close()
+
+
+class AudioDCT1Decoder(_Decoder):
+    tokenizer_type: ClassVar[str] = "audio_dct1_v4"
+
+    def __init__(
+        self,
+        manifest: BundleManifest,
+        scale: np.ndarray,
+        *,
+        fitted: bool = True,
+        device: str = "auto",
+        cuda_batch_frames: int = 2048,
+    ) -> None:
+        self._manifest = manifest
+        self._scale = np.array(scale, dtype=np.float64, copy=True)
+        self._fitted = bool(fitted)
+        self.device = resolve_device(device)
+        self.cuda_batch_frames = max(1, int(cuda_batch_frames))
+        self._scale_t: Any = (
+            torch.tensor(self._scale, device=self.device, dtype=torch.float32)
+            if self.device.startswith("cuda") and _HAS_TORCH
+            else None
+        )
+        self._status = freeze_status(
+            {
+                "tokenizer_type": manifest.tokenizer_type,
+                "params_hash": manifest.params_hash,
+                "generation": manifest.generation,
+                "vocab_size": manifest.vocab_size,
+                "serialization": manifest.serialization,
+                "frame_size": int(manifest.params["frame_size"]),
+                "keep_bins": int(manifest.params["keep_bins"]),
+                "channels": int(manifest.params["channels"]),
+                "sample_rate": int(manifest.params["sample_rate"]),
+                "dct_type": 1,
+                "device": self.device,
+                "cuda_available": is_cuda_available(),
+                "fitted": self._fitted,
+                "hydrated_in_memory": True,
+            }
+        )
 
     @classmethod
-    def load(cls, stm: io.IOBase) -> "AudioTokenizer":
-        payload = pickle.load(stm)
-        if payload.get("type") != "AudioTokenizer":
-            raise ValueError("invalid AudioTokenizer data")
-        tokenizer = cls(
-            channels=payload.get("channels", 1),
-            sample_rate=payload.get("sample_rate", 44100),
-            bits_per_sample=payload.get("bits_per_sample", 16),
-            signed=payload.get("signed", True),
-            mu=payload["mu"],
-            max_abs=payload["max_abs"],
-        )
-        shape = payload["shape"]
-        tokenizer._shape = None if shape is None else tuple(shape)
-        return tokenizer
+    def load(
+        cls,
+        path: Path | str,
+        *,
+        cache_dir: Path | None = None,
+        device: str = "auto",
+    ) -> "AudioDCT1Decoder":
+        manifest, payload, arrays, _ = read_portable_bundle(path, cls.tokenizer_type)
+        fitted = bool(payload.get("fitted", manifest.decode_meta.get("fitted", False)))
+        return cls(manifest=manifest, scale=arrays["scale"], fitted=fitted, device=device)
 
-    def dump(self, stm: io.IOBase) -> io.IOBase:
-        pickle.dump(
-            {
-                "type": "AudioTokenizer",
-                "channels": self.channels,
-                "sample_rate": self.sample_rate,
-                "bits_per_sample": self.bits_per_sample,
-                "signed": self.signed,
-                "mu": self.mu,
-                "max_abs": self.max_abs,
-                "shape": None if self._shape is None else list(self._shape),
-            },
-            stm,
-        )
-        return stm
+    def decode(self, ids: TokenIds) -> np.ndarray:
+        if not self._fitted:
+            raise RuntimeError("Cannot decode from an unfitted AudioDCT1Encoder bundle")
+        arr = ensure_1d_ids(ids)
+        frame_size = int(self._manifest.params["frame_size"])
+        keep_bins = int(self._manifest.params["keep_bins"])
+        channels = int(self._manifest.params["channels"])
+        levels = int(self._manifest.params["levels"])
+        unit = keep_bins * channels
+        if arr.size % unit != 0:
+            raise ValueError(f"Token length {arr.size} is not divisible by keep_bins*channels={unit}")
+        n_frames = arr.size // unit
+
+        if self.device.startswith("cuda") and _HAS_TORCH and self._scale_t is not None:
+            q_all = arr.reshape(n_frames, keep_bins, channels)
+            scale_kept = self._scale_t[:, :keep_bins].transpose(0, 1).unsqueeze(0)
+            chunks: list[np.ndarray] = []
+            with torch.inference_mode():
+                for start in range(0, n_frames, self.cuda_batch_frames):
+                    q_b = torch.from_numpy(q_all[start : start + self.cuda_batch_frames]).to(self.device)
+                    q_b = torch.clamp(q_b, 0, levels - 1).to(torch.float32)
+                    normed = (q_b / float(levels - 1)) * 2.0 - 1.0
+                    coeffs = torch.zeros(
+                        (q_b.shape[0], frame_size, channels), device=self.device, dtype=torch.float32
+                    )
+                    coeffs[:, :keep_bins, :] = normed * scale_kept
+                    frames = idct_1d_torch(coeffs, dct_type=1, axis=1, device=self.device)
+                    chunks.append(frames.reshape(-1, channels).cpu().numpy().astype(np.float64))
+            out = np.concatenate(chunks, axis=0) if len(chunks) > 1 else chunks[0]
+        else:
+            q = np.clip(arr, 0, levels - 1).reshape(n_frames, keep_bins, channels)
+            normed = (q.astype(np.float64) / (levels - 1)) * 2.0 - 1.0
+            coeffs = np.zeros((n_frames, frame_size, channels), dtype=np.float64)
+            coeffs[:, :keep_bins, :] = normed * self._scale[:, :keep_bins].T[None, :, :]
+            frames = idct_1d(coeffs, dct_type=1, axis=1)
+            out = frames.reshape(n_frames * frame_size, channels)
+
+        last_shape = self._manifest.decode_meta.get("last_shape")
+        if last_shape and int(last_shape[0]) <= out.shape[0]:
+            out = out[: int(last_shape[0])]
+        return out.reshape(-1) if channels == 1 else out
+
+    @property
+    def status(self) -> MappingProxyType[str, Any]:
+        return self._status

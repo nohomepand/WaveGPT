@@ -13,3 +13,5 @@ wheels/
 !.gitignore
 !.python-version
 data/
+
+**/*_ignore*

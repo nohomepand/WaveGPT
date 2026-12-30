@@ -20,7 +20,7 @@ DATASET_CHOICES = {
 }
 
 
-def load_or_fit_tokenizer(tokenizer, text, cache_dir: Path):
+def load_or_fit_tokenizer(tokenizer: tokenizers.tokenizer._Encoder, text, cache_dir: Path):
     tokenizer_type = f"{type(tokenizer).__module__}.{type(tokenizer).__qualname__}"
     initial_state = tokenizer.dumps()
     cache_metadata = {
@@ -705,10 +705,11 @@ def load_or_train_model(
 
 
 @torch.no_grad()
-def complete(model, tokenizer: tokenizers._Tokenizer, prompt, device, max_new_tokens=160):
+def complete(model, tokenizer: tokenizers.tokenizer._Encoder, prompt, device, max_new_tokens=160):
     token_ids = tokenizer.encode(prompt)
     if not token_ids:
         raise ValueError("Prompt must contain at least one character")
+    decoder = tokenizer.getDecoder()
 
     model.eval()
     states = model.init_states(1, device)
@@ -729,11 +730,11 @@ def complete(model, tokenizer: tokenizers._Tokenizer, prompt, device, max_new_to
         next_token = torch.multinomial(probabilities, num_samples=1)
         next_id = next_token.item()
         generated_ids.append(next_id)
-        if tokenizer.decode([next_id]) == "\n":
+        if decoder.decode([next_id]) == "\n":
             break
         logits, states = model.step_recurrent(next_token, position, states)
         position += 1
-    return tokenizer.decode(generated_ids).strip()
+    return decoder.decode(generated_ids).strip()
 
 
 def _read_positive_int(prompt, default):
@@ -776,8 +777,9 @@ def benchmark():
         source_label = f"custom:{dataset_name}:{max_documents}"
 
     conversation_text = "\n".join(source_texts)
-    from .tokenizers import language, japanese
-    tokenizer = japanese.JapaneseTokenizer(vocab_size=8)
+    #from .tokenizers import language, japanese
+    from .tokenizers import text
+    tokenizer = text.TextEncoder() # japanese.JapaneseTokenizer(vocab_size=8)
     # tokenizer = language.LanguageTokenizer()
     tokenizer_cache_dir = (
         Path(__file__).resolve().parents[2]
