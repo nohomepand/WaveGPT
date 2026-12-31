@@ -8,7 +8,8 @@ def main():
     # eval4.benchmark()
     # from . import eval5; eval5.benchmark(); return
     # from . import eval6; eval6.benchmark(); return
-    from . import eval7; eval7.benchmark(); return
+    # from . import eval7; eval7.benchmark(); return
+    from . import eval8; eval8.benchmark(); return
 
     # teacher, student = spectral_gpt_v2.runit()
     # spectral_gpt_v2.train_student(
