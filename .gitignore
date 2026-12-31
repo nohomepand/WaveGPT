@@ -15,3 +15,7 @@ wheels/
 data/
 
 **/*_ignore*
+
+# Experiment data/checkpoints (regenerable, see experiments/README.md)
+experiments/data/
+experiments/results/
