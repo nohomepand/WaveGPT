@@ -71,14 +71,31 @@ def open_disk_cache(
     return Cache(str(path), disk_write_threshold=disk_write_threshold)
 
 
+def _canonicalize_for_serialization(obj: Any) -> Any:
+    if isinstance(obj, Mapping):
+        return {
+            key: _canonicalize_for_serialization(obj[key])
+            for key in sorted(obj, key=lambda key: str(key))
+        }
+    if isinstance(obj, (list, tuple)):
+        return [_canonicalize_for_serialization(value) for value in obj]
+    return obj
+
+
 def encode_msgpack_or_json(obj: Any) -> tuple[bytes, str]:
+    obj = _canonicalize_for_serialization(obj)
     try:
         import msgpack  # type: ignore
 
         return msgpack.packb(obj, use_bin_type=True), "msgpack"
     except ImportError:
         return (
-            json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8"),
+            json.dumps(
+                obj,
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("utf-8"),
             "json",
         )
 
@@ -129,6 +146,7 @@ class BundleManifest:
             },
             ensure_ascii=False,
             indent=2,
+            sort_keys=True,
         ).encode("utf-8")
 
     @classmethod
@@ -146,6 +164,19 @@ class BundleManifest:
         )
 
 
+def _write_bundle_entry(zf: zipfile.ZipFile, name: str, data: bytes) -> None:
+    """Write a ZIP entry without timestamps or host-specific metadata.
+
+    Bundle bytes are hashed to form tokenizer/model cache keys, so saving
+    the same state must produce the same bytes every time.
+    """
+    info = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
+    info.compress_type = zipfile.ZIP_DEFLATED
+    info.create_system = 3  # Unix, so external_attr is interpreted consistently.
+    info.external_attr = 0o600 << 16
+    zf.writestr(info, data)
+
+
 def write_portable_bundle(
     path: Path | str,
     manifest: BundleManifest,
@@ -159,25 +190,40 @@ def write_portable_bundle(
     os.close(fd)
     tmp_path = Path(tmp_name)
     try:
-        with zipfile.ZipFile(tmp_path, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
-            zf.writestr("manifest.json", manifest.to_json())
-            zf.writestr(f"payload.{manifest.serialization}", payload_bytes)
+        with zipfile.ZipFile(
+            tmp_path,
+            mode="w",
+            compression=zipfile.ZIP_DEFLATED,
+            compresslevel=9,
+        ) as zf:
+            _write_bundle_entry(zf, "manifest.json", manifest.to_json())
+            _write_bundle_entry(
+                zf, f"payload.{manifest.serialization}", payload_bytes
+            )
 
             array_index: list[str] = []
             if arrays:
                 for name, arr in sorted(arrays.items()):
                     arc_name = f"arrays/{name}.npy"
-                    zf.writestr(arc_name, save_array_npy_bytes(arr))
+                    _write_bundle_entry(zf, arc_name, save_array_npy_bytes(arr))
                     array_index.append(arc_name)
-            zf.writestr("array_index.json", json.dumps(array_index).encode("utf-8"))
+            _write_bundle_entry(
+                zf,
+                "array_index.json",
+                json.dumps(array_index, separators=(",", ":")).encode("utf-8"),
+            )
 
             cache_index: list[str] = []
             if cache_entries:
                 for key, raw in sorted(cache_entries.items()):
                     arc_name = f"cache/{key}"
-                    zf.writestr(arc_name, raw)
+                    _write_bundle_entry(zf, arc_name, raw)
                     cache_index.append(arc_name)
-            zf.writestr("cache_index.json", json.dumps(cache_index).encode("utf-8"))
+            _write_bundle_entry(
+                zf,
+                "cache_index.json",
+                json.dumps(cache_index, separators=(",", ":")).encode("utf-8"),
+            )
         os.replace(tmp_path, target)
     except Exception:
         if tmp_path.exists():

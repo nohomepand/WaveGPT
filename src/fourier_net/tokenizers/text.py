@@ -38,11 +38,7 @@ if _HAS_TORCH:
 SPECIAL_TOKENS: tuple[str, ...] = ("<pad>", "<unk>", "<bos>", "<eos>")
 
 
-def _decode_byte_token(token: str) -> bytes | None:
-    matches = re.findall(r"<0x([0-9A-F]{2})>", token)
-    if not matches or "".join(f"<0x{value}>" for value in matches) != token:
-        return None
-    return bytes(int(value, 16) for value in matches)
+_BYTE_TOKEN_RE = re.compile(r"<0x([0-9A-Fa-f]{2})>")
 
 
 @njit(cache=True, parallel=True)
@@ -280,17 +276,24 @@ class TextEncoder(_Encoder):
         self._id_to_token[tid] = token
         return tid
 
-    def _text_to_pieces(self, text: str) -> list[str]:
+    def _text_to_pieces(self, text: str, *, register_new: bool = False) -> list[str]:
         normed = _normalize_text(text, self.normalization)
         pieces: list[str] = []
         for ch in normed:
             codepoint = ord(ch)
             if codepoint < 128:
                 pieces.append(f"<0x{codepoint:02X}>")
-            else:
+            elif register_new:
                 pieces.append(ch)
                 if self._get_token_id(ch) is None and self._vocab_size < self.vocab_size_limit:
                     self._register_token(ch)
+            elif self._get_token_id(ch) is not None:
+                pieces.append(ch)
+            else:
+                # Encoding must not grow the vocabulary after training.
+                # Represent an unseen character as its UTF-8 bytes, which
+                # are already in the vocabulary as byte tokens.
+                pieces.extend(f"<0x{byte:02X}>" for byte in ch.encode("utf-8"))
         return pieces
 
     def _apply_merges(self, pieces: list[str]) -> list[str]:
@@ -320,7 +323,9 @@ class TextEncoder(_Encoder):
         id_to_tok_local: dict[int, str] = {}
 
         for text in texts:
-            pieces = self._apply_merges(self._text_to_pieces(text))
+            pieces = self._apply_merges(
+                self._text_to_pieces(text, register_new=True)
+            )
             if not pieces:
                 continue
             arr = np.empty(len(pieces), dtype=np.int64)
@@ -404,7 +409,9 @@ class TextEncoder(_Encoder):
         cached = self.cache.get(ekey)
         if cached is not None:
             return np.asarray(json.loads(str(cached)), dtype=np.int64)
-        pieces = self._apply_merges(self._text_to_pieces(data))
+        pieces = self._apply_merges(
+            self._text_to_pieces(data, register_new=False)
+        )
         ids = [
             tid if (tid := self._get_token_id(p)) is not None else 1
             for p in pieces
@@ -600,12 +607,21 @@ class TextDecoder(_Decoder):
             if tid in skip:
                 continue
             tok = self._id_to_token.get(int(tid), "<unk>")
-            byte_token = _decode_byte_token(tok)
-            if byte_token is not None:
-                byte_buf.extend(byte_token)
-                continue
-            flush_bytes()
-            out.append(tok)
+            # Merged tokens may contain literal text and byte markers in
+            # the same token, e.g. "ユーザー<0x3A><0x20>". Expand every
+            # byte marker instead of only whole-token byte sequences.
+            pos = 0
+            for match in _BYTE_TOKEN_RE.finditer(tok):
+                literal = tok[pos:match.start()]
+                if literal:
+                    flush_bytes()
+                    out.append(literal)
+                byte_buf.append(int(match.group(1), 16))
+                pos = match.end()
+            literal = tok[pos:]
+            if literal:
+                flush_bytes()
+                out.append(literal)
         flush_bytes()
         return "".join(out)
 

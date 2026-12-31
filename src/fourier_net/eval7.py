@@ -13,7 +13,7 @@ from fourier_net import tokenizers
 UNKNOWN_TOKEN = "\0"
 CONVERSATION_DATASET = "shi3z/Japanese_Wikipedia_Conversation"
 CONVERSATION_FORMAT_VERSION = 2
-TOKENIZER_STATE_CACHE_VERSION = 1
+TOKENIZER_STATE_CACHE_VERSION = 2
 DATASET_CHOICES = {
     "1": ("会話型Wikipedia QA", "shi3z/Japanese_Wikipedia_Conversation"),
     "2": ("日本語Wikipedia本文", "izumi-lab/wikipedia-ja-20230720"),
@@ -48,7 +48,7 @@ def load_or_fit_tokenizer(
         "dataset_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
         "initial_state_sha256": hashlib.sha256(initial_state).hexdigest(),
         "tokenizer_type": tokenizer_type,
-        "fit_options": {"num_merges": None},
+        "fit_options": {"num_merges": None, "text_splits": text_splits},
     }
     cache_key = hashlib.sha256(
         json.dumps(cache_metadata, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -732,9 +732,16 @@ def load_or_train_model(
 
 @torch.no_grad()
 def complete(model, tokenizer: tokenizers.tokenizer._Encoder, prompt, device, max_new_tokens=160):
-    token_ids = tokenizer.encode(prompt)
-    if not token_ids:
+    # Tokenizer.encode() may return a list or a NumPy array depending on
+    # the encoder implementation; normalize it before checking emptiness.
+    token_ids = [int(token_id) for token_id in tokenizer.encode(prompt)]
+    if len(token_ids) == 0:
         raise ValueError("Prompt must contain at least one character")
+    vocab_size = model.lm_head.out_features
+    token_ids = [
+        token_id if 0 <= token_id < vocab_size else 1  # TextEncoder <unk>
+        for token_id in token_ids
+    ]
     decoder = tokenizer.getDecoder()
 
     model.eval()
@@ -756,8 +763,9 @@ def complete(model, tokenizer: tokenizers.tokenizer._Encoder, prompt, device, ma
         next_token = torch.multinomial(probabilities, num_samples=1)
         next_id = next_token.item()
         generated_ids.append(next_id)
-        if decoder.decode([next_id]) == "\n":
-            break
+        generated_text = decoder.decode(generated_ids)
+        if "\n" in generated_text:
+            return generated_text.split("\n", 1)[0].strip()
         logits, states = model.step_recurrent(next_token, position, states)
         position += 1
     return decoder.decode(generated_ids).strip()
