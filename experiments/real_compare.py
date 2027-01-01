@@ -306,6 +306,27 @@ def make_model(name, vocab):
             model.pos_embed.zero_()
         model.pos_embed.requires_grad_(False)
         return model
+    if name == "eval8_dct_hybrid_decay10_nopos_attnwide_d256_l6":
+        # Same architecture as the Wavelet best recipe, DCT embedding basis.
+        model = WaveletSpectralLM(
+            vocab, embed_dim=256, num_layers=6, max_len=512,
+            attention_every=3, num_heads=8, detail_decay=1.0, basis="dct",
+        )
+        model = _replace_attention(model, multiscale=True, sink=True, qk_norm=True)
+        with torch.no_grad():
+            model.pos_embed.zero_()
+        model.pos_embed.requires_grad_(False)
+        return model
+    if name == "eval8_dct_hybrid_decay10_nopos_attnwide":
+        model = WaveletSpectralLM(
+            vocab, embed_dim=128, num_layers=4, max_len=512,
+            attention_every=4, num_heads=4, detail_decay=1.0, basis="dct",
+        )
+        model = _replace_attention(model, multiscale=True, sink=True, qk_norm=True)
+        with torch.no_grad():
+            model.pos_embed.zero_()
+        model.pos_embed.requires_grad_(False)
+        return model
     if name in ("eval8_wavelet_hybrid_decay10_nopos_attnwide_d512_l8",
                 "eval8_wavelet_hybrid_decay10_nopos_attnwide_d256_l8"):
         dim, layers, heads = (512, 8, 8) if "d512" in name else (256, 8, 8)

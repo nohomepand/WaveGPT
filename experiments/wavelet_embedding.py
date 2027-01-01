@@ -43,6 +43,15 @@ def haar_basis(dim: int) -> torch.Tensor:
     return basis
 
 
+def dct_basis(dim: int) -> torch.Tensor:
+    """Orthonormal DCT-II basis rows [DC, low freq, ..., high freq]."""
+    n = torch.arange(dim, dtype=torch.float32)
+    basis = torch.cos(math.pi * (n.unsqueeze(0) + 0.5) * n.unsqueeze(1) / dim)
+    basis = basis * math.sqrt(2.0 / dim)
+    basis[0] *= 1.0 / math.sqrt(2.0)
+    return basis
+
+
 def band_scales(dim: int, detail_decay: float = 0.7) -> torch.Tensor:
     """Scale for [approximation, coarse detail, ..., finest detail]."""
     scales = torch.empty(dim)
@@ -65,6 +74,7 @@ class WaveletSpectralLM(SpectralLMV2):
         *args,
         detail_decay: float = 0.7,
         active_coeffs: int | None = None,
+        basis: str = "haar",
         **kwargs,
     ):
         kwargs["tie_embeddings"] = True
@@ -73,7 +83,8 @@ class WaveletSpectralLM(SpectralLMV2):
         self.active_coeffs = active_coeffs or dim
         if not 1 <= self.active_coeffs <= dim:
             raise ValueError("active_coeffs must be within embed_dim")
-        self.register_buffer("haar_basis", haar_basis(dim))
+        basis_fn = dct_basis if basis == "dct" else haar_basis
+        self.register_buffer("haar_basis", basis_fn(dim))
         self.register_buffer(
             "coeff_scales", band_scales(dim, detail_decay=detail_decay)
         )
