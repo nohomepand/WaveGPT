@@ -403,13 +403,17 @@ def freq_precondition_grads(model, strength):
                 basis = basis * math.sqrt(2.0 / d)
                 basis[0] *= 1.0 / math.sqrt(2.0)
                 _DCT_CACHE[key] = basis
-            freqs = torch.arange(d, device=g.device, dtype=torch.float32)
-            gain = 1.0 + strength * torch.exp(-freqs / (d / 8.0))
+            gain = _GAIN_CACHE.get((d, g.device, strength))
+            if gain is None:
+                freqs = torch.arange(d, device=g.device, dtype=torch.float32)
+                gain = 1.0 + strength * torch.exp(-freqs / (d / 8.0))
+                _GAIN_CACHE[(d, g.device, strength)] = gain
             coeff = g.float() @ basis.T
             param.grad = ((coeff * gain) @ basis).to(g.dtype)
 
 
 _DCT_CACHE = {}
+_GAIN_CACHE = {}
 
 
 def main():
