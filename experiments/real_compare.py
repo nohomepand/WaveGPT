@@ -306,6 +306,18 @@ def make_model(name, vocab):
             model.pos_embed.zero_()
         model.pos_embed.requires_grad_(False)
         return model
+    if name in ("eval8_wavelet_hybrid_decay10_nopos_attnwide_d512_l8",
+                "eval8_wavelet_hybrid_decay10_nopos_attnwide_d256_l8"):
+        dim, layers, heads = (512, 8, 8) if "d512" in name else (256, 8, 8)
+        model = WaveletSpectralLM(
+            vocab, embed_dim=dim, num_layers=layers, max_len=512,
+            attention_every=2, num_heads=heads, detail_decay=1.0,
+        )
+        model = _replace_attention(model, multiscale=True, sink=True, qk_norm=True)
+        with torch.no_grad():
+            model.pos_embed.zero_()
+        model.pos_embed.requires_grad_(False)
+        return model
     if name == "eval8_d128_hybrid_untied":
         return eval8.SpectralLMV2(
             vocab, embed_dim=128, num_layers=4, max_len=512,
