@@ -375,6 +375,43 @@ def generate_transformer(model, tokenizer, prompt, max_new=80):
     return decoder.decode(generated).strip()
 
 
+def freq_precondition_grads(model, strength):
+    """Heat-equation-style gradient preconditioning.
+
+    Diffusion spreads low frequencies slowly in parameter space too:
+    coarse (low-frequency) directions of a weight matrix move sluggishly
+    under plain gradient descent.  In the DCT basis along the input dim
+    we amplify low-frequency gradient components by
+    1 + strength * exp(-f / (D/8)), i.e. an approximate inverse of the
+    diffusion operator (I - alpha * Laplacian)^-1 restricted to a
+    low-frequency boost.  Applied to 2-D weights only.
+    """
+    if not strength:
+        return
+    with torch.no_grad():
+        for param in model.parameters():
+            if param.grad is None or param.ndim != 2 or param.shape[1] < 8:
+                continue
+            g = param.grad
+            d = g.shape[1]
+            # DCT-II via FFT-free matrix for small dims (cached on device)
+            key = (d, g.device)
+            basis = _DCT_CACHE.get(key)
+            if basis is None:
+                n = torch.arange(d, device=g.device, dtype=torch.float32)
+                basis = torch.cos(math.pi * (n.unsqueeze(0) + 0.5) * n.unsqueeze(1) / d)
+                basis = basis * math.sqrt(2.0 / d)
+                basis[0] *= 1.0 / math.sqrt(2.0)
+                _DCT_CACHE[key] = basis
+            freqs = torch.arange(d, device=g.device, dtype=torch.float32)
+            gain = 1.0 + strength * torch.exp(-freqs / (d / 8.0))
+            coeff = g.float() @ basis.T
+            param.grad = ((coeff * gain) @ basis).to(g.dtype)
+
+
+_DCT_CACHE = {}
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", required=True)
@@ -387,6 +424,9 @@ def main():
     parser.add_argument("--device", default="auto", help="auto|cuda|cpu")
     parser.add_argument("--tag", default="")
     parser.add_argument("--data-dir", default=str(ROOT))
+    parser.add_argument("--freq-precond", type=float, default=0.0,
+                        help="boost low-frequency gradient components along "
+                             "the input dim of 2-D weights (DCT preconditioner)")
     parser.add_argument("--sink-reg", type=float, default=0.0,
                         help="penalty coefficient on mean attention sink mass")
     parser.add_argument("--osc-lr-mult", type=float, default=1.0,
@@ -570,6 +610,7 @@ def main():
             "data_dir": str(data_dir),
             "osc_lr_mult": args.osc_lr_mult,
             "sink_reg": args.sink_reg,
+            "freq_precond": args.freq_precond,
             "optimizer": args.optimizer,
             "schedule": args.schedule,
             "ema_decay": args.ema_decay,
@@ -579,7 +620,7 @@ def main():
         }
         saved = checkpoint.get("args", {})
         # Old checkpoints lack data_dir/osc_lr_mult; they used defaults.
-        saved = {"data_dir": str(ROOT), "osc_lr_mult": 1.0, "sink_reg": 0.0, "optimizer": "adamw", "schedule": "onecycle", "ema_decay": 0.0, "weight_decay": 0.01, "wd_split": False, "init_from": "", **saved}
+        saved = {"data_dir": str(ROOT), "osc_lr_mult": 1.0, "sink_reg": 0.0, "freq_precond": 0.0, "optimizer": "adamw", "schedule": "onecycle", "ema_decay": 0.0, "weight_decay": 0.01, "wd_split": False, "init_from": "", **saved}
         # init_from only matters at step 0; old checkpoints may lack it.
         saved.pop("init_from", None); expected.pop("init_from", None)
         if saved != expected:
@@ -627,6 +668,7 @@ def main():
             loss = loss + model.detail_regularization(reg_strength)
         optimizer.zero_grad(set_to_none=True)
         loss.backward()
+        freq_precondition_grads(model, args.freq_precond)
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         optimizer.step()
         scheduler.step()
@@ -671,6 +713,7 @@ def main():
                     "data_dir": str(data_dir),
                     "osc_lr_mult": args.osc_lr_mult,
             "sink_reg": args.sink_reg,
+            "freq_precond": args.freq_precond,
                     "optimizer": args.optimizer,
                     "schedule": args.schedule,
                     "ema_decay": args.ema_decay,
@@ -750,6 +793,7 @@ def main():
         "data_dir": str(data_dir),
         "osc_lr_mult": args.osc_lr_mult,
             "sink_reg": args.sink_reg,
+            "freq_precond": args.freq_precond,
         "optimizer": args.optimizer,
         "schedule": args.schedule,
         "ema_decay": args.ema_decay,
