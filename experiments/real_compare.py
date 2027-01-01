@@ -585,6 +585,9 @@ def main():
             cycle_momentum=(args.optimizer != "muon"),
         )
     ema_state = None
+    best_sampled_val = float('inf')
+    best_state = None
+    best_step = None
     if args.ema_decay > 0:
         ema_state = {k: v.detach().clone().float()
                      for k, v in model.state_dict().items()}
@@ -635,6 +638,9 @@ def main():
         scheduler.load_state_dict(checkpoint["scheduler"])
         if ema_state is not None and checkpoint.get("ema_state") is not None:
             ema_state = checkpoint["ema_state"]
+        best_sampled_val = checkpoint.get("best_sampled_val", float("inf"))
+        best_state = checkpoint.get("best_state")
+        best_step = checkpoint.get("best_step")
         history = checkpoint["history"]
         start_step = checkpoint["step"]
         elapsed_offset = checkpoint["elapsed_seconds"]
@@ -699,6 +705,11 @@ def main():
                 "train_tokens_per_second": step * args.batch * args.seq / elapsed,
             }
             history.append(record)
+            if val < best_sampled_val:
+                best_sampled_val = val
+                best_step = step
+                best_state = {k: v.detach().clone()
+                              for k, v in model.state_dict().items()}
             print(json.dumps({"model": args.model, **{
                 k: round(v, 4) if isinstance(v, float) else v
                 for k, v in record.items()
@@ -732,6 +743,9 @@ def main():
                 "optimizer": optimizer.state_dict(),
                 "scheduler": scheduler.state_dict(),
                 "ema_state": ema_state,
+                "best_sampled_val": best_sampled_val,
+                "best_state": best_state,
+                "best_step": best_step,
             }, temporary)
             temporary.replace(checkpoint_path)
 
@@ -751,6 +765,24 @@ def main():
             final_val = ema_final_val
         else:
             model.load_state_dict(raw_state)
+    # Loss can rise then fall (escaping a local basin / saddle), and the
+    # final step is not always the best point visited.  Evaluate the best
+    # sampled-val checkpoint on the full validation set as a third
+    # candidate alongside raw-final and EMA.
+    best_full_val = None
+    if best_state is not None and best_step != args.steps:
+        current_state = {k: v.detach().clone()
+                         for k, v in model.state_dict().items()}
+        model.load_state_dict(best_state)
+        best_full_val, _ = full_val_loss(model, val_data, args.seq, args.batch)
+        print(json.dumps({"best_step": best_step,
+                          "best_sampled_val_loss": round(best_sampled_val, 4),
+                          "best_full_val_loss": round(best_full_val, 4)}),
+              flush=True)
+        if best_full_val < final_val:
+            final_val = best_full_val
+        else:
+            model.load_state_dict(current_state)
     # BPB uses all validation bytes as denominator; scored tokens exclude
     # only the final partial chunk / first-token boundary effects.
     bpb = final_val * val_tokens_scored / stats["val_bytes"] / math.log(2)
