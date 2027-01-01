@@ -42,6 +42,58 @@ def ngram_stats(ids, n):
     }
 
 
+
+def _content_words(text):
+    """Kanji/kana content-word proxy: runs of >=2 kanji or >=3 katakana."""
+    return re.findall(r"[\u4e00-\u9fff]{2,}|[\u30a0-\u30ff]{3,}", text)
+
+
+def _char_ngram_cosine(a, b, n=3):
+    def grams(t):
+        t = re.sub(r"\s+", "", t)
+        return Counter(t[i:i+n] for i in range(max(0, len(t)-n+1)))
+    ga, gb = grams(a), grams(b)
+    if not ga or not gb:
+        return 0.0
+    dot = sum(ga[g]*gb[g] for g in ga.keys() & gb.keys())
+    norm = math.sqrt(sum(v*v for v in ga.values()) * sum(v*v for v in gb.values()))
+    return dot / norm if norm else 0.0
+
+
+def semantic_metrics(text, prompt=""):
+    """Proxy metrics for semantic continuity of generated text.
+
+    No external embedding model: adjacent-sentence character-ngram cosine,
+    content-word overlap between neighbouring sentences, prompt keyword
+    retention, and topic drift from first to last sentence.  These reward
+    staying on topic without verbatim repetition (read together with
+    distinct-n / repeated-trigram, which punish copying).
+    """
+    sentences = [s.strip() for s in re.split(r"[。！？\n]", text) if len(s.strip()) >= 4]
+    if len(sentences) < 2:
+        return {"sentence_count_semantic": len(sentences),
+                "adjacent_sentence_cosine": 0.0,
+                "adjacent_content_overlap": 0.0,
+                "topic_drift_cosine": 0.0,
+                "prompt_keyword_retention": 0.0}
+    adj_cos = [_char_ngram_cosine(sentences[i], sentences[i+1])
+               for i in range(len(sentences)-1)]
+    overlaps = []
+    for i in range(len(sentences)-1):
+        wa, wb = set(_content_words(sentences[i])), set(_content_words(sentences[i+1]))
+        overlaps.append(len(wa & wb) / len(wa | wb) if wa | wb else 0.0)
+    prompt_words = set(_content_words(prompt))
+    gen_words = set(_content_words(text))
+    return {
+        "sentence_count_semantic": len(sentences),
+        "adjacent_sentence_cosine": sum(adj_cos) / len(adj_cos),
+        "adjacent_content_overlap": sum(overlaps) / len(overlaps),
+        "topic_drift_cosine": _char_ngram_cosine(sentences[0], sentences[-1]),
+        "prompt_keyword_retention": (
+            len(prompt_words & gen_words) / len(prompt_words) if prompt_words else 0.0),
+    }
+
+
 @torch.no_grad()
 def generate(model, tokenizer, prompt, max_new, temperature, top_k, seed,
              repetition_penalty=1.0, no_repeat_ngram=0):
@@ -102,6 +154,7 @@ def generate(model, tokenizer, prompt, max_new, temperature, top_k, seed,
             sum(len(s) for s in sentences) / len(sentences) if sentences else 0.0
         ),
         "replacement_char_fraction": text.count("\ufffd") / max(1, len(text)),
+        "semantic": semantic_metrics(text, prompt),
     }
 
 
@@ -230,6 +283,10 @@ def main():
                 r["distinct_3"]["repeated_fraction"] for r in rows
             ) / len(rows),
             "mean_sentence_chars": sum(r["mean_sentence_chars"] for r in rows) / len(rows),
+            "adjacent_sentence_cosine": sum(r["semantic"]["adjacent_sentence_cosine"] for r in rows) / len(rows),
+            "adjacent_content_overlap": sum(r["semantic"]["adjacent_content_overlap"] for r in rows) / len(rows),
+            "topic_drift_cosine": sum(r["semantic"]["topic_drift_cosine"] for r in rows) / len(rows),
+            "prompt_keyword_retention": sum(r["semantic"]["prompt_keyword_retention"] for r in rows) / len(rows),
         }
     out = OUT / f"{args.model}{suffix}_seed{args.seed}.coherence.json"
     out.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
