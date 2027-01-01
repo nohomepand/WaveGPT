@@ -161,7 +161,9 @@ class WideAttention(nn.Module):
         if self.sink:
             # Softmax with an extra zero-value sink logit per head.
             sink=self.sink_logit.view(1,-1,1,1).expand(scores.shape[0],-1,scores.shape[2],1)
-            attn=torch.softmax(torch.cat([scores,sink],dim=-1),dim=-1)[...,:-1]
+            full=torch.softmax(torch.cat([scores,sink],dim=-1),dim=-1)
+            self.last_sink_mass=full[...,-1].mean()
+            attn=full[...,:-1]
         else:
             attn=torch.softmax(scores,dim=-1)
         return torch.matmul(attn,v)
@@ -292,6 +294,18 @@ def make_model(name, vocab):
             model.pos_embed.zero_()
         model.pos_embed.requires_grad_(False)
         return model
+    if name == "eval8_wavelet_hybrid_decay10_nopos_attnwide_d256_l6":
+        # Best-recipe scaling variant for CUDA: Haar basis needs power-of-2
+        # width, so d256 (not d192). Attention in 2 of 6 layers.
+        model = WaveletSpectralLM(
+            vocab, embed_dim=256, num_layers=6, max_len=512,
+            attention_every=3, num_heads=8, detail_decay=1.0,
+        )
+        model = _replace_attention(model, multiscale=True, sink=True, qk_norm=True)
+        with torch.no_grad():
+            model.pos_embed.zero_()
+        model.pos_embed.requires_grad_(False)
+        return model
     if name == "eval8_d128_hybrid_untied":
         return eval8.SpectralLMV2(
             vocab, embed_dim=128, num_layers=4, max_len=512,
@@ -373,6 +387,8 @@ def main():
     parser.add_argument("--device", default="auto", help="auto|cuda|cpu")
     parser.add_argument("--tag", default="")
     parser.add_argument("--data-dir", default=str(ROOT))
+    parser.add_argument("--sink-reg", type=float, default=0.0,
+                        help="penalty coefficient on mean attention sink mass")
     parser.add_argument("--osc-lr-mult", type=float, default=1.0,
                         help="LR multiplier for log_tau/omega; also removes "
                              "weight decay from oscillator params when != 1")
@@ -553,6 +569,7 @@ def main():
             "seed": args.seed,
             "data_dir": str(data_dir),
             "osc_lr_mult": args.osc_lr_mult,
+            "sink_reg": args.sink_reg,
             "optimizer": args.optimizer,
             "schedule": args.schedule,
             "ema_decay": args.ema_decay,
@@ -562,7 +579,7 @@ def main():
         }
         saved = checkpoint.get("args", {})
         # Old checkpoints lack data_dir/osc_lr_mult; they used defaults.
-        saved = {"data_dir": str(ROOT), "osc_lr_mult": 1.0, "optimizer": "adamw", "schedule": "onecycle", "ema_decay": 0.0, "weight_decay": 0.01, "wd_split": False, "init_from": "", **saved}
+        saved = {"data_dir": str(ROOT), "osc_lr_mult": 1.0, "sink_reg": 0.0, "optimizer": "adamw", "schedule": "onecycle", "ema_decay": 0.0, "weight_decay": 0.01, "wd_split": False, "init_from": "", **saved}
         # init_from only matters at step 0; old checkpoints may lack it.
         saved.pop("init_from", None); expected.pop("init_from", None)
         if saved != expected:
@@ -599,6 +616,12 @@ def main():
         loss = F.cross_entropy(
             logits.reshape(-1, logits.shape[-1]), y.reshape(-1)
         )
+        if args.sink_reg:
+            masses=[b.attention.last_sink_mass for b in model.blocks
+                    if getattr(b,"attention",None) is not None
+                    and getattr(b.attention,"last_sink_mass",None) is not None]
+            if masses:
+                loss = loss + args.sink_reg * torch.stack(masses).mean()
         reg_strength = getattr(model, "detail_reg_strength", 0.0)
         if reg_strength:
             loss = loss + model.detail_regularization(reg_strength)
@@ -647,6 +670,7 @@ def main():
                     "seed": args.seed,
                     "data_dir": str(data_dir),
                     "osc_lr_mult": args.osc_lr_mult,
+            "sink_reg": args.sink_reg,
                     "optimizer": args.optimizer,
                     "schedule": args.schedule,
                     "ema_decay": args.ema_decay,
@@ -725,6 +749,7 @@ def main():
         "generations": generations,
         "data_dir": str(data_dir),
         "osc_lr_mult": args.osc_lr_mult,
+            "sink_reg": args.sink_reg,
         "optimizer": args.optimizer,
         "schedule": args.schedule,
         "ema_decay": args.ema_decay,

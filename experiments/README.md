@@ -81,3 +81,18 @@ Notes:
 - `real_compare.py --help` lists all variants (`--model` names are in
   `make_model`) and recipe flags (`--optimizer`, `--schedule`,
   `--ema-decay`, `--wd-split`, `--osc-lr-mult`, `--init-from`).
+
+## Next experiments (prepared 2027-01-01)
+
+```bash
+# d256/L6 scaling variant (6.6M params), same recipe, 9,000 steps:
+uv run python experiments/real_compare.py \
+  --model eval8_wavelet_hybrid_decay10_nopos_attnwide_d256_l6 --tag d256l6 \
+  --data-dir experiments/data/real_data_big \
+  --steps 9000 --batch 16 --seq 128 --lr 0.002 --seed 0 \
+  --ema-decay 0.999 --optimizer muon --schedule wsd --wd-split \
+  --osc-lr-mult 10 --device cuda
+
+# Sink-mass regularization (attention sink was 0.51-0.56 of mass):
+# add --sink-reg 0.1 to the bigbest2 command above (try 0.03 / 0.1 / 0.3).
+```
