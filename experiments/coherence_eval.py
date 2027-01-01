@@ -44,7 +44,7 @@ def ngram_stats(ids, n):
 
 @torch.no_grad()
 def generate(model, tokenizer, prompt, max_new, temperature, top_k, seed):
-    generator = torch.Generator().manual_seed(seed)
+    generator = torch.Generator(device=next(model.parameters()).device).manual_seed(seed)
     ids = [int(i) for i in tokenizer.encode(prompt)]
     ids = [i if 0 <= i < model.vocab_size else 1 for i in ids]
     states = model.init_states(1, next(model.parameters()).device)
@@ -115,7 +115,7 @@ def attention_stats(model, tokenizer, prompt):
             attn_mod = current.attention
             split = getattr(attn_mod, "_split", None) or attn_mod._split_qkv
             q, k, _ = split(attn_in)
-            positions = torch.arange(ids.shape[1])
+            positions = torch.arange(ids.shape[1], device=ids.device)
             q = eval8._apply_rope(q, positions)
             k = eval8._apply_rope(k, positions)
             if getattr(attn_mod, "q_norm", None) is not None:
