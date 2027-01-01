@@ -27,7 +27,8 @@ def main():
     train_texts = small["train"] + extra
     val_texts = small["val"]
 
-    encoder = TextEncoder(max_vocab=args.vocab)
+    encoder = TextEncoder(vocab_size=args.vocab, device="cpu",
+                          cache_dir=BASE / "data/tokenizer_cache")
     fitted = 0
     started = time.perf_counter()
     for text in train_texts:
@@ -36,7 +37,7 @@ def main():
         for i in range(0, len(text), 1000):
             encoder.fit(text[i:i + 1000])
         fitted += len(text)
-    print(f"fitted vocab={len(encoder.vocab)} on {fitted} chars "
+    print(f"fitted vocab={encoder.vocab_size} on {fitted} chars "
           f"in {time.perf_counter() - started:.1f}s", flush=True)
 
     def tokenize(texts, label):
@@ -53,7 +54,8 @@ def main():
     out = BASE / f"data/real_data_big_v{args.vocab}"
     out.mkdir(parents=True, exist_ok=True)
     torch.save({"train": train_ids, "val": val_ids}, out / "tokens.pt")
-    (out / "tokenizer.bundle").write_bytes(encoder.save())
+    encoder.save(out / "tokenizer.bundle")
+    encoder.close()
     stats = {
         "train_documents": len(train_texts),
         "val_documents": len(val_texts),
@@ -62,7 +64,7 @@ def main():
         "val_bytes": sum(len(t.encode()) for t in val_texts),
         "train_tokens": int(train_ids.numel()),
         "val_tokens": int(val_ids.numel()),
-        "vocab_size": len(encoder.vocab),
+        "vocab_size": encoder.vocab_size,
         "val_text_sha256": hashlib.sha256(
             "\n".join(val_texts).encode()).hexdigest(),
     }
