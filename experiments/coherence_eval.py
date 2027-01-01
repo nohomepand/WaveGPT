@@ -43,7 +43,8 @@ def ngram_stats(ids, n):
 
 
 @torch.no_grad()
-def generate(model, tokenizer, prompt, max_new, temperature, top_k, seed):
+def generate(model, tokenizer, prompt, max_new, temperature, top_k, seed,
+             repetition_penalty=1.0, no_repeat_ngram=0):
     generator = torch.Generator(device=next(model.parameters()).device).manual_seed(seed)
     ids = [int(i) for i in tokenizer.encode(prompt)]
     ids = [i if 0 <= i < model.vocab_size else 1 for i in ids]
@@ -55,13 +56,26 @@ def generate(model, tokenizer, prompt, max_new, temperature, top_k, seed):
         )
     generated, entropies, top_probs = [], [], []
     for offset in range(max_new):
-        probs = torch.softmax(logits[0], dim=-1)
+        adjusted = logits[0].clone()
+        if repetition_penalty != 1.0 and generated:
+            seen = torch.tensor(sorted(set(generated)), device=adjusted.device)
+            vals = adjusted[seen]
+            adjusted[seen] = torch.where(
+                vals > 0, vals / repetition_penalty, vals * repetition_penalty)
+        if no_repeat_ngram > 1 and len(generated) >= no_repeat_ngram - 1:
+            prefix = tuple(generated[-(no_repeat_ngram - 1):])
+            banned = [generated[i + no_repeat_ngram - 1]
+                      for i in range(len(generated) - no_repeat_ngram + 1)
+                      if tuple(generated[i:i + no_repeat_ngram - 1]) == prefix]
+            if banned:
+                adjusted[torch.tensor(sorted(set(banned)), device=adjusted.device)] = float("-inf")
+        probs = torch.softmax(adjusted, dim=-1)
         entropies.append(float(-(probs * probs.clamp_min(1e-12).log()).sum()))
         top_probs.append(float(probs.max()))
         if temperature <= 0:
-            next_id = int(torch.argmax(logits[0]))
+            next_id = int(torch.argmax(adjusted))
         else:
-            scaled = logits[0] / temperature
+            scaled = adjusted / temperature
             threshold = torch.topk(scaled, min(top_k, scaled.numel())).values[-1]
             scaled = scaled.masked_fill(scaled < threshold, float("-inf"))
             next_id = int(torch.multinomial(
@@ -168,6 +182,10 @@ def main():
     parser.add_argument("--max-new", type=int, default=192)
     parser.add_argument("--device", default="auto")
     parser.add_argument("--data-dir", default=str(ROOT))
+    parser.add_argument("--temperature", type=float, default=0.7)
+    parser.add_argument("--top-k", type=int, default=20)
+    parser.add_argument("--repetition-penalty", type=float, default=1.0)
+    parser.add_argument("--no-repeat-ngram", type=int, default=0)
     args = parser.parse_args()
     device = torch.device("cuda" if (args.device=="auto" and torch.cuda.is_available()) else args.device if args.device!="auto" else "cpu")
     if device.type=="cpu": torch.set_num_threads(1)
@@ -188,11 +206,13 @@ def main():
         "seed": args.seed,
         "max_new_tokens": args.max_new,
         "greedy": [
-            generate(model, tokenizer, p, args.max_new, 0.0, 1, args.seed)
+            generate(model, tokenizer, p, args.max_new, 0.0, 1, args.seed,
+                     args.repetition_penalty, args.no_repeat_ngram)
             for p in PROMPTS
         ],
         "sampled_temp07_topk20": [
-            generate(model, tokenizer, p, args.max_new, 0.7, 20, args.seed)
+            generate(model, tokenizer, p, args.max_new, args.temperature, args.top_k, args.seed,
+                     args.repetition_penalty, args.no_repeat_ngram)
             for p in PROMPTS
         ],
         "attention": [
