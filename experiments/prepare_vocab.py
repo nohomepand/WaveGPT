@@ -50,12 +50,25 @@ def main():
                               cache_dir=BASE / "data/tokenizer_cache")
         fitted = 0
         started = time.perf_counter()
-        for text in train_texts:
+        last_report = started
+        for doc, text in enumerate(train_texts):
             if fitted >= args.fit_chars:
                 break
             for i in range(0, len(text), 1000):
                 encoder.fit(text[i:i + 1000])
             fitted += len(text)
+            now = time.perf_counter()
+            if now - last_report >= 5.0:
+                last_report = now
+                elapsed = now - started
+                rate = fitted / elapsed if elapsed > 0 else 0
+                eta = (args.fit_chars - fitted) / rate if rate > 0 else 0
+                print(f"\rfit {fitted:,}/{args.fit_chars:,} chars "
+                      f"({100 * fitted / args.fit_chars:.1f}%), "
+                      f"doc {doc + 1}, vocab {encoder.vocab_size:,}, "
+                      f"{rate:,.0f} chars/s, elapsed {elapsed:.0f}s, "
+                      f"ETA {eta:.0f}s", end="", flush=True)
+        print(flush=True)
         print(f"fitted vocab={encoder.vocab_size} on {fitted} chars "
               f"in {time.perf_counter() - started:.1f}s", flush=True)
         encoder.save(bundle)
