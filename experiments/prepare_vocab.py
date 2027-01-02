@@ -5,6 +5,10 @@ experiments/data/real_data_big/texts_big.json (additional train docs),
 fits a TextEncoder with --vocab, and writes a new data dir with the same
 layout real_compare.py expects.  Validation texts are unchanged, so
 bits-per-byte is directly comparable across vocab sizes.
+
+Resumable: the fitted tokenizer bundle is saved as soon as fitting
+finishes, and encoding progress is checkpointed every 1000 docs, so a
+restart resumes instead of redoing the fit and encoding from scratch.
 """
 import argparse, hashlib, json, sys, time
 from pathlib import Path
@@ -14,6 +18,12 @@ sys.path.insert(0, str(BASE.parent / "src"))
 
 import torch
 from fourier_net.tokenizers.text import TextEncoder
+
+
+def save_atomic(obj, path):
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    torch.save(obj, tmp)
+    tmp.replace(path)
 
 
 def main():
@@ -27,34 +37,53 @@ def main():
     train_texts = small["train"] + extra
     val_texts = small["val"]
 
-    encoder = TextEncoder(vocab_size=args.vocab, device="cpu",
-                          cache_dir=BASE / "data/tokenizer_cache")
-    fitted = 0
-    started = time.perf_counter()
-    for text in train_texts:
-        if fitted >= args.fit_chars:
-            break
-        for i in range(0, len(text), 1000):
-            encoder.fit(text[i:i + 1000])
-        fitted += len(text)
-    print(f"fitted vocab={encoder.vocab_size} on {fitted} chars "
-          f"in {time.perf_counter() - started:.1f}s", flush=True)
+    out = BASE / f"data/real_data_big_v{args.vocab}"
+    out.mkdir(parents=True, exist_ok=True)
+    bundle = out / "tokenizer.bundle"
+
+    if bundle.exists():
+        encoder = TextEncoder.load(bundle, cache_dir=BASE / "data/tokenizer_cache")
+        print(f"loaded fitted vocab={encoder.vocab_size} from {bundle}",
+              flush=True)
+    else:
+        encoder = TextEncoder(vocab_size=args.vocab, device="cpu",
+                              cache_dir=BASE / "data/tokenizer_cache")
+        fitted = 0
+        started = time.perf_counter()
+        for text in train_texts:
+            if fitted >= args.fit_chars:
+                break
+            for i in range(0, len(text), 1000):
+                encoder.fit(text[i:i + 1000])
+            fitted += len(text)
+        print(f"fitted vocab={encoder.vocab_size} on {fitted} chars "
+              f"in {time.perf_counter() - started:.1f}s", flush=True)
+        encoder.save(bundle)
+        print(f"saved tokenizer bundle to {bundle}", flush=True)
 
     def tokenize(texts, label):
-        ids = []
-        for i, text in enumerate(texts):
-            ids.extend(int(t) for t in encoder.encode(text))
+        partial = out / f"partial_{label}.pt"
+        ids, start = [], 0
+        if partial.exists():
+            saved = torch.load(partial)
+            ids, start = saved["ids"].tolist(), saved["next_doc"]
+            print(f"{label} resuming at doc {start}/{len(texts)}, "
+                  f"{len(ids)} tokens", flush=True)
+        for i in range(start, len(texts)):
+            ids.extend(int(t) for t in encoder.encode(texts[i]))
+            if (i + 1) % 1000 == 0:
+                save_atomic({"next_doc": i + 1,
+                             "ids": torch.tensor(ids, dtype=torch.int32)},
+                            partial)
             if (i + 1) % 5000 == 0:
                 print(f"{label} {i + 1}/{len(texts)} docs, {len(ids)} tokens",
                       flush=True)
+        partial.unlink(missing_ok=True)
         return torch.tensor(ids, dtype=torch.long)
 
     train_ids = tokenize(train_texts, "train")
     val_ids = tokenize(val_texts, "val")
-    out = BASE / f"data/real_data_big_v{args.vocab}"
-    out.mkdir(parents=True, exist_ok=True)
     torch.save({"train": train_ids, "val": val_ids}, out / "tokens.pt")
-    encoder.save(out / "tokenizer.bundle")
     encoder.close()
     stats = {
         "train_documents": len(train_texts),
