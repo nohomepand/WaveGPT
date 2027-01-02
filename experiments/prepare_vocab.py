@@ -22,8 +22,8 @@ def main():
     parser.add_argument("--fit-chars", type=int, default=20_000_000)
     args = parser.parse_args()
 
-    small = json.loads((BASE / "data/real_data/texts.json").read_text())
-    extra = json.loads((BASE / "data/real_data_big/texts_big.json").read_text())
+    small = json.loads((BASE / "data/real_data/texts.json").read_text(encoding="utf-8"))
+    extra = json.loads((BASE / "data/real_data_big/texts_big.json").read_text(encoding="utf-8"))
     train_texts = small["train"] + extra
     val_texts = small["val"]
 
